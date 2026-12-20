@@ -1,0 +1,36 @@
+{
+  "campaign_name": "brain_streamer_launch_2x5",
+  "platform": "tiktok",
+  "min_clip_duration_sec": 25.0,
+  "max_clip_duration_sec": 55.0,
+  "framing_mode": "streamer_split",
+  "facecam_box": {
+    "x": 0.72,
+    "y": 0.04,
+    "width": 0.25,
+    "height": 0.30
+  },
+  "streamer_top_ratio": 0.42,
+  "num_clips": 2,
+  "variants_per_clip": 5,
+  "required_hashtags": [
+    "#ad",
+    "#braincontent"
+  ],
+  "required_disclosures": [
+    "Sponsored by Brain Content Division."
+  ],
+  "sfx_dir": "assets/sfx",
+  "hook_duration_sec": 3.0,
+  "resources": {
+    "local_cpu_slots": 1,
+    "use_nice": true,
+    "nice_level": 19,
+    "prefer_vaapi": false,
+    "vaapi_device": "/dev/dri/renderD128",
+    "x264_preset": "veryfast",
+    "x264_crf": 23,
+    "whisper_model": "base",
+    "whisper_compute_type": "int8"
+  }
+}
