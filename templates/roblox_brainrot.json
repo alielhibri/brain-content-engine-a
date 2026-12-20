@@ -1,0 +1,32 @@
+{
+  "template_name": "roblox_brainrot",
+  "niche": "Roblox & High-Energy Gaming",
+  "platform": "tiktok",
+  "min_duration_sec": 35.0,
+  "max_duration_sec": 55.0,
+  "num_scripts": 2,
+  "variants_per_script": 3,
+  "hook_duration_sec": 3.0,
+  "caption_font_size": 78,
+  "card_theme": {
+    "style": "sticker_pop",
+    "bg_rgb": [36, 14, 58],
+    "accent_rgb": [255, 224, 0],
+    "text_rgb": [255, 255, 255]
+  },
+  "required_hashtags": [
+    "#roblox",
+    "#gaming",
+    "#fyp"
+  ],
+  "required_disclosures": [],
+  "sfx_dir": "assets/sfx",
+  "resources": {
+    "local_cpu_slots": 1,
+    "use_nice": true,
+    "nice_level": 19,
+    "prefer_vaapi": false,
+    "x264_preset": "veryfast",
+    "x264_crf": 23
+  }
+}

@@ -1,39 +1,49 @@
-# Brain Content Division — Engine A (Stage A+B) & Goal 2
+# Brain Content Division — Engines A, B & C + Official Publishing & Outlier Research
 
-**Paid Commercial Auto-Clipper, Variant Generator, Official API Scheduled Publisher & YouTube Shorts Outlier Research Engine**, engineered for low-core Ubuntu Server hardware (Intel i7-7600U, 2 cores / 4 threads, 16 GB RAM, Intel HD 620, no discrete GPU).
+Full commercial short-form production & publishing suite engineered for low-core Ubuntu Server hardware (Intel i7-7600U, 2 cores / 4 threads, 16 GB RAM, Intel HD 620, no discrete GPU):
+
+- **Engine A:** Paid Commercial Auto-Clipper & `N x M` Variant Generator (`run`)
+- **Goal 2:** Official API Scheduled Posting Adapters (`publish`) & YouTube Shorts Outlier Research Engine (`research`)
+- **Goal 3:** Commercial-Safe TTS Layer (`src/tts/`), **Engine B** Faceless Script-to-Short Factory (`generate-short`), and **Engine C** Zero-Cost 2D Python Physics Challenge Generator (`generate-physics`)
 
 ## Architecture
-
-Engine A uses a lightweight **Python 3.11+ + FFmpeg + Pillow + `.ass` + SQLite (WAL)** stack behind clean pluggable interfaces so future renderers (`HyperFramesRenderer`, `ThreeJSRenderer`) and Brain's centralized LLM/TTS provider layer drop in without rewriting the core pipeline:
 
 ```text
 src/
 ├── config.py                     # CampaignConfig, ResourceConfig, N x M variant strategy loader
-├── models.py                     # Shared Pydantic models (Transcript, IdeationPlan, QAResult, RunManifest)
+├── models.py                     # Shared Pydantic models (Transcript, IdeationPlan, QAResult, CostLedger, RunManifest)
 ├── providers/
 │   ├── base.py                   # Pluggable LLMProvider ABC
 │   ├── deepseek.py               # DeepSeek API provider (DEEPSEEK_API_KEY, exact token & cache-hit USD ledger)
 │   └── mock.py                   # Deterministic offline MockLLMProvider ($0)
+├── tts/
+│   ├── base.py                   # Pluggable commercial-safe TTSProvider ABC (audio, timestamps, chars, USD)
+│   ├── piper.py                  # Local CPU Piper TTS wrapper (commercial-safe, $0/video, nice -n 19)
+│   ├── gcp_tts.py                # Official Google Cloud TTS REST adapter (Neural2/Chirp, header auth, redact_secrets)
+│   └── mock.py                   # Offline FFmpeg speech-like MockTTSProvider ($0)
 ├── renderers/
 │   ├── base.py                   # Pluggable Renderer ABC (RenderJob / RenderResult)
 │   └── ffmpeg_renderer.py        # FFmpeg + Pillow hook banners + .ass word-pop + VAAPI/libx264 fallback
+├── engines/
+│   ├── script_to_short.py        # Engine B: 2-pass Writer+Critic, swappable templates, Pillow cards, TTS, QA, manifest
+│   └── physics_2d.py             # Engine C: Zero-cost headless pymunk+pygame 2D physics ($0 AI tokens)
 ├── publish/
-│   ├── base.py                   # Pluggable Publisher ABC, SHA-256 helper, local env/file secret loader
-│   ├── ledger.py                 # SQLite WAL ledger (data/content.db) + manifest.json published gate updater
-│   ├── youtube.py                # Official YouTube Data API v3 resumable upload + publishAt scheduling
+│   ├── base.py                   # Pluggable Publisher ABC, SHA-256 helper, redact_secrets, local secret loader
+│   ├── ledger.py                 # SQLite WAL ledger (data/content.db) + atomic manifest published gate updater
+│   ├── youtube.py                # Official YouTube Data API v3 chunked resumable upload + publishAt scheduling
 │   ├── meta.py                   # Official Meta Graph API Instagram Reels (+ Trial Reels handoff) & FB Reels
 │   ├── tiktok.py                 # Official TikTok Content Posting API v2 (direct + inbox modes)
 │   └── service.py                # Approval (--dry-run vs --approve), QA, disclosure, & duplicate-upload gates
 ├── research/
-│   ├── youtube_outliers.py       # Official YouTube Data API v3 Shorts outlier tracker + quota cap
+│   ├── youtube_outliers.py       # Official YouTube Data API v3 Shorts outlier tracker + persisted daily quota cap
 │   └── reel_inbox.py             # Reel Inbox JSON/Markdown importer (UNTRUSTED_EXTERNAL_DATA sanitizer)
-├── ingest.py                     # Step 1: local .mp4 or yt-dlp URL; captions first ($0), faster-whisper CPU int8 fallback
-├── ideate.py                     # Step 2: N clips x M 3-second hook variants with strict schema validation
-├── subtitles.py                  # Step 3A: 2-3 word .ass word-pop captions with active-word highlight & safe margins
-├── qa.py                         # Step 4: Deterministic ffprobe/FFmpeg QA gate (1080x1920, codecs, audio, blank/decode)
-├── manifest.py                   # Step 5: output/<run_id>/manifest.json, cost ledger, 6 commercial validation gates
-├── pipeline.py                   # End-to-end orchestrator (default local_cpu_slots=1, nice -n 19)
-└── cli.py                        # CLI entrypoint: python -m src.cli <run|publish|research> ...
+├── ingest.py / ideate.py / subtitles.py / qa.py / manifest.py / pipeline.py
+└── cli.py                        # CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research>
+
+templates/                        # Engine B swappable niche templates
+├── tech_ai.json                  # Dark UI callout cards, comparison bullets, affiliate disclosure
+├── faceless_lifestyle.json       # Editorial product cards, aesthetic typography, ad disclosure
+└── roblox_brainrot.json          # Sticker pop cards, high-energy SFX cues, punchy captions
 ```
 
 ## Ubuntu 24.04 Installation (`brain-server`)
@@ -60,198 +70,137 @@ pip install -e ".[dev]"
 vainfo --display drm --device /dev/dri/renderD128
 ```
 
-## Quick Start — Engine A (Auto-Clipper & Variant Generator)
+---
 
-### Offline test run (`--mock-llm`, \$0 API cost)
+## Engine A — Auto-Clipper & Variant Generator (`run`)
 
 ```bash
+# Offline test run (--mock-llm, $0 API cost)
 python -m src.cli run \
   --input /path/to/source.mp4 \
   --campaign campaigns/streamer_split_2x5.json \
   --mock-llm
-```
 
-### Live DeepSeek run with arbitrary `N x M` overrides
-
-```bash
+# Live DeepSeek run with arbitrary N x M overrides (e.g. 5x2 or 10x1)
 export DEEPSEEK_API_KEY="sk-..."
-
-# 5 clips x 2 variants = 10 videos
 python -m src.cli run \
   --input "https://www.youtube.com/watch?v=EXAMPLE" \
   --campaign campaigns/podcast_center_5x2.json \
   --clips 5 --variants 2
-
-# 10 clips x 1 variant = 10 videos, attempting Intel QuickSync VAAPI (falls back to libx264 veryfast)
-python -m src.cli run \
-  --input /path/to/source.mp4 \
-  --campaign campaigns/streamer_split_2x5.json \
-  --clips 10 --variants 1 --vaapi
-
-# Dry run (ingestion + ideation + .ass subtitles + manifest only, no video encode)
-python -m src.cli run \
-  --input /path/to/source.mp4 \
-  --campaign campaigns/streamer_split_2x5.json \
-  --mock-llm --dry-run
 ```
 
 ---
 
-## Goal 2 — Official API Credentials Setup (Zero Secrets in Git)
+## Goal 3 — Commercial-Safe TTS Setup & Engines B + C
 
-All API keys and OAuth tokens are loaded strictly from environment variables or a gitignored local JSON file (default `.secrets/credentials.json`, or set `BRAIN_CREDENTIALS_FILE=/path/to/credentials.json`). Never commit `.secrets/`, `credentials/`, `data/`, or `*.token.json`.
-
-### 1. YouTube Data API v3 (Shorts Publishing + Outlier Research)
-1. In **Google Cloud Console**, enable **YouTube Data API v3**.
-2. **For Outlier Research (`research outliers`):** Create an API key and export `YOUTUBE_API_KEY`.
-   - Daily quota cap defaults to `5,000` units (safely under the `10,000` free units/day ceiling). Engine A avoids `search.list` (100 units) and uses `channels.list` + `playlistItems.list` + batched `videos.list` (~3 units/channel).
-3. **For Scheduled Shorts Upload (`publish --platform youtube`):** Create an OAuth 2.0 Client ID with `https://www.googleapis.com/auth/youtube.upload` scope and export:
+### Commercial-Safe TTS Providers (No `edge-tts` Default)
+1. **Local CPU Piper TTS (default for `generate-short`, commercial-safe, \$0/video):**
    ```bash
-   export YOUTUBE_OAUTH_ACCESS_TOKEN="ya29...."
-   export YOUTUBE_CHANNEL_ID="UC..."
-   # Set to "true" ONLY after completing Google's YouTube API Services audit;
-   # unverified Google projects created after July 28, 2020 are locked to privacyStatus="private".
-   export YOUTUBE_API_VERIFIED_PROJECT="false"
+   pip install piper-tts
+   # Download a commercial-safe ONNX voice model (e.g. en_US-lessac-medium.onnx + .onnx.json)
+   export PIPER_VOICE_MODEL="/path/to/en_US-lessac-medium.onnx"
    ```
-
-### 2. Meta Graph API (Instagram Reels + Trial Reels + Facebook Reels)
-1. In **Meta for Developers**, create a Business App with **Instagram Graph API** (`instagram_basic`, `instagram_content_publish`) and/or **Facebook Pages** (`pages_show_list`, `pages_manage_posts`, `publish_video`) permissions.
-2. Export:
+2. **Official Google Cloud Text-to-Speech (Neural2 / Chirp voices):**
+   - Enable **Cloud Text-to-Speech API** in Google Cloud Console.
+   - Authenticate via header-only credentials (never query-string keys; errors scrubbed via `redact_secrets`):
    ```bash
-   export META_ACCESS_TOKEN="EAAG..."
-   export INSTAGRAM_BUSINESS_ACCOUNT_ID="178414..."
-   export FACEBOOK_PAGE_ID="102938..."
-   # Required for Instagram Reels container creation (public HTTPS URL serving rendered clips):
-   export META_MEDIA_BASE_URL="https://cdn.yourdomain.com/clips"
+   # Option A: OAuth 2.0 Bearer token
+   export GOOGLE_CLOUD_TTS_ACCESS_TOKEN="ya29...."
+   # Option B: API key sent via X-Goog-Api-Key header
+   export GOOGLE_CLOUD_TTS_API_KEY="AIza..."
    ```
-3. **Instagram Trial Reels (`--trial-reel`):** Passes `trial_params` to `/{ig_user_id}/media`. If Meta rejects `trial_params` due to account eligibility or permissions, Engine A cleanly writes a manual **Trial Reels Handoff Packet** (`.json` + `.md` checklist under `<run_dir>/handoff/`) without crashing the batch.
+   - Pass `--tts-provider gcp --gcp-voice en-US-Neural2-J` (or `en-US-Chirp3-HD-Charon`). Exact character count and estimated USD cost are logged to `manifest.json`.
+3. **Offline Mock TTS (`--mock-tts`):** Synthesizes speech-like modulated WAV audio via FFmpeg + deterministic word timestamps (\$0, no network).
 
-### 3. TikTok Content Posting API v2
-1. In **TikTok for Developers**, add **Content Posting API** (`video.publish` for Direct Post on audited apps, or `video.upload` for Drafts/Inbox).
-2. Export:
-   ```bash
-   export TIKTOK_ACCESS_TOKEN="act...."
-   export TIKTOK_OPEN_ID="open_id_..."
-   ```
-3. Use `--post-mode inbox` while TikTok app audit is pending, or `--post-mode direct` once audited.
+### Engine B — Faceless Script-to-Short Factory (`generate-short`)
+
+Runs a 2-pass **Writer + Critic** script loop (rewriting once if Critic hook score < 8), synthesizes commercial-safe TTS, generates `.ass` word-pop captions + Pillow `[VISUAL_CARD]` overlays + opening hook banners/SFX, validates every `.mp4` via `src/qa.py`, and writes a publish-ready `manifest.json`.
+
+```bash
+# Offline test run (1 script x 2 variants, tech_ai template)
+python -m src.cli generate-short \
+  --template templates/tech_ai.json \
+  --topic "How Local AI Cuts Video Costs to Zero" \
+  --broll /path/to/broll_dir_or_mp4 \
+  --scripts 1 --variants 2 \
+  --mock-llm --mock-tts
+
+# Live run with DeepSeek + local Piper TTS (5 scripts x 2 variants, faceless_lifestyle template)
+export DEEPSEEK_API_KEY="sk-..."
+export PIPER_VOICE_MODEL="/path/to/en_US-lessac-medium.onnx"
+python -m src.cli generate-short \
+  --template templates/faceless_lifestyle.json \
+  --topic "5 Minimalist Desk Upgrades Under $30" \
+  --broll /path/to/aesthetic_broll/ \
+  --scripts 5 --variants 2
+```
+
+### Engine C — Zero-Cost 2D Python Physics Challenge Generator (`generate-physics`)
+
+Headless (`SDL_VIDEODRIVER=dummy`), deterministic (`--seed`), procedural `pymunk` + `pygame` + NumPy bounce audio + FFmpeg 1080x1920 30fps `.mp4`, costing **\$0.00 in AI tokens per video**. Automatically verified by `src/qa.py` and packaged into `manifest.json` for `src/publish/`.
+
+```bash
+# Format 1: Shrinking Rotating Ring Escape
+python -m src.cli generate-physics \
+  --format shrinking_ring_escape \
+  --seed 42 \
+  --duration 30 \
+  --hook-text "Can the ball escape in 30 seconds?"
+
+# Format 2: Marble Survival Race
+python -m src.cli generate-physics \
+  --format marble_survival_race \
+  --seed 108 \
+  --duration 30 \
+  --hook-text "Which marble survives the obstacle race?"
+```
 
 ---
 
-## Goal 2 — CLI Examples
+## Goal 2 — Official API Publishing & Outlier Research
 
-### Scheduled Publishing (`publish`)
+All API keys and OAuth tokens are loaded strictly from environment variables or a gitignored local JSON file (`.secrets/credentials.json` or `BRAIN_CREDENTIALS_FILE`).
 
-> **Safety Gate:** `publish` ALWAYS defaults to `--dry-run`. Live API calls require explicit `--approve`, passing `src/qa.py` checks, verified campaign disclosures/hashtags, and passing the SQLite (`data/content.db`, WAL mode) SHA-256 duplicate-upload guard. On confirmed live success, `commercial_validation_gates.published` is automatically updated to `true` in `manifest.json`.
+- **YouTube Data API v3:** `YOUTUBE_API_KEY` (research, 5,000-unit daily cap), `YOUTUBE_OAUTH_ACCESS_TOKEN`, `YOUTUBE_CHANNEL_ID`, `YOUTUBE_API_VERIFIED_PROJECT=false|true`.
+- **Meta Graph API:** `META_ACCESS_TOKEN`, `INSTAGRAM_BUSINESS_ACCOUNT_ID`, `FACEBOOK_PAGE_ID`, `META_MEDIA_BASE_URL` (Instagram Trial Reels `--trial-reel` falls back cleanly to a manual handoff packet if ineligible).
+- **TikTok Content Posting API v2:** `TIKTOK_ACCESS_TOKEN`, `TIKTOK_OPEN_ID` (`--post-mode direct` or `--post-mode inbox`).
 
 ```bash
-# 1. Dry-run validation (default — zero live API calls)
-python -m src.cli publish \
-  --manifest output/<run_id>/manifest.json \
-  --platform youtube \
-  --schedule-at 2026-12-25T15:00:00Z
-
-# 2. Approved live YouTube Shorts scheduled upload (privacyStatus=private + publishAt)
+# Scheduled publishing (defaults to --dry-run; live API calls require --approve + QA pass + disclosures)
 python -m src.cli publish \
   --manifest output/<run_id>/manifest.json \
   --platform youtube \
   --schedule-at 2026-12-25T15:00:00Z \
   --approve
 
-# 3. Approved Instagram Trial Reels (auto-falls back to manual handoff packet if ineligible)
-python -m src.cli publish \
-  --manifest output/<run_id>/manifest.json \
-  --platform instagram \
-  --media-base-url https://cdn.yourdomain.com/clips \
-  --trial-reel \
-  --approve
-
-# 4. Approved TikTok Drafts/Inbox upload (or --post-mode direct for audited apps)
-python -m src.cli publish \
-  --manifest output/<run_id>/manifest.json \
-  --platform tiktok \
-  --post-mode inbox \
-  --approve
-```
-
-### YouTube Shorts Outlier Research & Reel Inbox Importer (`research`)
-
-```bash
-# Offline test run with synthetic multi-channel Shorts data ($0, no API key needed)
+# YouTube Shorts account-normalized outlier tracker (--mock-api for $0 offline run)
 python -m src.cli research outliers \
   --config research_configs/ai_creator_tools.json \
   --mock-api
 
-# Live YouTube Data API v3 outlier run (writes JSON + Markdown to output/research/)
-export YOUTUBE_API_KEY="AIza..."
-python -m src.cli research outliers \
-  --config research_configs/ai_creator_tools.json
-
-# Import locally exported Reel Inbox JSON or Markdown (sanitized & tagged UNTRUSTED_EXTERNAL_DATA)
+# Reel Inbox untrusted reference importer (sanitizes & tags UNTRUSTED_EXTERNAL_DATA in SQLite)
 python -m src.cli research import-reels \
   --input /path/to/reel_inbox_export.json
 ```
 
 ---
 
-## Sample Campaign Config (`campaigns/streamer_split_2x5.json`)
-
-```json
-{
-  "campaign_name": "brain_streamer_launch_2x5",
-  "platform": "tiktok",
-  "min_clip_duration_sec": 25.0,
-  "max_clip_duration_sec": 55.0,
-  "framing_mode": "streamer_split",
-  "facecam_box": {
-    "x": 0.72,
-    "y": 0.04,
-    "width": 0.25,
-    "height": 0.30
-  },
-  "streamer_top_ratio": 0.42,
-  "num_clips": 2,
-  "variants_per_clip": 5,
-  "required_hashtags": ["#ad", "#braincontent"],
-  "required_disclosures": ["Sponsored by Brain Content Division."],
-  "sfx_dir": "assets/sfx",
-  "hook_duration_sec": 3.0,
-  "resources": {
-    "local_cpu_slots": 1,
-    "use_nice": true,
-    "nice_level": 19,
-    "prefer_vaapi": false,
-    "vaapi_device": "/dev/dri/renderD128",
-    "x264_preset": "veryfast",
-    "x264_crf": 23,
-    "whisper_model": "base",
-    "whisper_compute_type": "int8"
-  }
-}
-```
-
 ## Verified Test Results & Measured Render Times
 
-Executed with `python3 -m pytest -v` on Ubuntu 24.04 (CPU-only `libx264 -preset veryfast`, `nice -n 19`, `local_cpu_slots=1`, 2 encoder threads):
+Executed with `python3 -m pytest -v` on Ubuntu 24.04 (CPU-only `libx264 -preset veryfast`, `nice -n 19`, `local_cpu_slots=1`):
 
-- **Full Test Suite:** **`33 passed in 267.11s (0:04:27)`** (100% pass, zero regressions)
-  - Engine A Config, `2x5`/`5x2`/`10x1`/`3x4` variant generation, DeepSeek cache-hit USD cost math, pluggable `LLMProvider` & `Renderer` drop-in: **9 passed**
-  - Engine A Deterministic QA failure detection (empty, wrong resolution, out-of-bounds duration, silent audio, blank frames, valid clip pass): **4 passed**
-  - Engine A `.ass` word-pop timing/highlighting & manifest cost ledger + 6 commercial gates: **4 passed**
-  - Engine A Full 120s synthetic video end-to-end `2x3` batch (`streamer_split` + Pillow hook banners + opening SFX + ducked BGM + `.ass` captions + QA): **1 passed (6/6 videos passed QA)**
-  - Goal 2 Official Publishing Adapters (YouTube `publishAt` + retry + unverified warning, Meta IG Reels poll/publish + Trial Reels handoff fallback + FB Reels scheduled, TikTok `direct` & `inbox`, SQLite WAL ledger, QA/disclosure/approval/duplicate gates, manifest `published` gate update, CLI default `--dry-run`): **8 passed**
-  - Goal 2 Outlier Research & Reel Inbox Importer (small-channel 10x beats large-channel 0.5x, age-adjustment math, quota cap enforcement, mocked YouTube API filtering + JSON/MD output, CLI `--mock-api`, Reel Inbox untrusted-input sanitization + SQLite dedup/persistence): **7 passed**
+- **Full Test Suite:** **`65 passed in 398.30s (0:06:38)`** (100% pass, zero regressions across all 54 existing tests + 11 new Goal 3 tests)
+  - Engine A core + audit hardening + 120s synthetic `2x3` end-to-end render: **27 passed**
+  - Goal 2 official publishing adapters + audit hardening + outlier research & Reel Inbox sanitization: **27 passed**
+  - Goal 3 commercial-safe TTS layer (Piper, GCP header auth & `redact_secrets`, Mock): **3 passed**
+  - Goal 3 Engine B (Writer+Critic retry/cost accumulation, all 3 templates, `2x5`/`5x2`/`10x1`, real 1080x1920 `1x2` render passing QA + publish dry-run): **6 passed**
+  - Goal 3 Engine C (`shrinking_ring_escape` + `marble_survival_race` rendering real 1080x1920 H.264/AAC videos passing QA, \$0 AI tokens, animated frames verified, publish dry-run): **2 passed**
 
-### Measured End-to-End `2x3` Batch Render Telemetry
+### Measured End-to-End CPU Render Times (1080x1920 30fps H.264/AAC)
 
-| Video ID | Clip Duration | Hook Style | Encoder | Render Time | Output Size | QA Status |
-| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
-| `clip01_v01` | 35.5s | Curiosity | `libx264` | 28.54s | 13,411 KB | PASS |
-| `clip01_v02` | 35.5s | Controversial | `libx264` | 28.46s | 13,473 KB | PASS |
-| `clip01_v03` | 35.5s | Bold Claim | `libx264` | 30.40s | 13,404 KB | PASS |
-| `clip02_v01` | 35.5s | Curiosity | `libx264` | 29.73s | 13,413 KB | PASS |
-| `clip02_v02` | 35.5s | Controversial | `libx264` | 28.73s | 13,480 KB | PASS |
-| `clip02_v03` | 35.5s | Bold Claim | `libx264` | 28.38s | 13,414 KB | PASS |
-
-- **Total Render Time (6 videos):** `174.23s` (**avg `29.04s / video`**, ~0.82x realtime)
-- **Mock LLM Token Usage:** `in=1405 | out=961 | cached=0 | total=2366` (`$0.000000` actual spend)
-- **Commercial Validation Gates Initial State:** `finished=True`, `published=False` (auto-flips to `True` upon approved live publish), `accepted=False`, `paid=False`, `profitable_batch=False`, `repeated_profitable=False`
+| Engine / Format | Clip Duration | Render Time | Output Size | AI Token Cost | QA Gate |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Engine A** (`streamer_split`, `2x3` batch avg) | 35.5s | **29.04s / video** | ~13.4 MB | \$0.00 (mock) | 6/6 PASS |
+| **Engine B** (`tech_ai` script-to-short, `1x2` avg) | 40.5s | **38.68s / video** | ~10.5 MB | \$0.00 (mock) | 2/2 PASS |
+| **Engine C** (`shrinking_ring_escape`, seed 42) | 8.0s | **7.61s** (~0.95x RT) | 730 KB | **\$0.00** | 1/1 PASS |
+| **Engine C** (`marble_survival_race`, seed 42) | 8.0s | **8.15s** (~1.02x RT) | 1,115 KB | **\$0.00** | 1/1 PASS |

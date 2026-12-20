@@ -1,0 +1,34 @@
+{
+  "template_name": "faceless_lifestyle",
+  "niche": "Faceless Aesthetic Lifestyle",
+  "platform": "instagram_reels",
+  "min_duration_sec": 35.0,
+  "max_duration_sec": 55.0,
+  "num_scripts": 2,
+  "variants_per_script": 3,
+  "hook_duration_sec": 3.0,
+  "caption_font_size": 68,
+  "card_theme": {
+    "style": "editorial_product",
+    "bg_rgb": [248, 244, 238],
+    "accent_rgb": [180, 128, 76],
+    "text_rgb": [28, 25, 23]
+  },
+  "required_hashtags": [
+    "#ad",
+    "#aestheticfinds",
+    "#reels"
+  ],
+  "required_disclosures": [
+    "Paid partnership / Ad."
+  ],
+  "sfx_dir": "assets/sfx",
+  "resources": {
+    "local_cpu_slots": 1,
+    "use_nice": true,
+    "nice_level": 19,
+    "prefer_vaapi": false,
+    "x264_preset": "veryfast",
+    "x264_crf": 23
+  }
+}

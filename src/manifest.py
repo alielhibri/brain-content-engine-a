@@ -27,6 +27,9 @@ def build_run_manifest(
     llm_usage: LLMUsage,
     videos: list[RenderedVideoRecord],
     dry_run: bool = False,
+    tts_provider: str | None = None,
+    tts_char_count: int = 0,
+    tts_cost_usd: float = 0.0,
 ) -> RunManifest:
     """Assemble the complete RunManifest with measured costs, render timings, and 6 commercial gates."""
     total_expected = campaign.total_expected_videos
@@ -36,7 +39,7 @@ def build_run_manifest(
     total_render_sec = round(sum(v.render_duration_sec for v in videos), 3)
     avg_render_sec = round(total_render_sec / total_rendered, 3) if total_rendered > 0 else 0.0
 
-    total_cost_usd = round(llm_usage.cost_usd + transcription_cost_usd, 8)
+    total_cost_usd = round(llm_usage.cost_usd + transcription_cost_usd + tts_cost_usd, 8)
     cost_per_video_usd = (
         round(total_cost_usd / total_rendered, 8) if total_rendered > 0 else 0.0
     )
@@ -50,6 +53,9 @@ def build_run_manifest(
         total_tokens=llm_usage.total_tokens,
         llm_cost_usd=round(llm_usage.cost_usd, 8),
         transcription_cost_usd=round(transcription_cost_usd, 8),
+        tts_provider=tts_provider,
+        tts_char_count=tts_char_count,
+        tts_cost_usd=round(tts_cost_usd, 8),
         total_cost_usd=total_cost_usd,
         cost_per_video_usd=cost_per_video_usd,
         total_render_duration_sec=total_render_sec,

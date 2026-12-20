@@ -129,6 +129,9 @@ class CostLedger(BaseModel):
     total_tokens: int = 0
     llm_cost_usd: float = 0.0
     transcription_cost_usd: float = 0.0
+    tts_provider: str | None = None
+    tts_char_count: int = 0
+    tts_cost_usd: float = 0.0
     total_cost_usd: float = 0.0
     cost_per_video_usd: float = 0.0
     total_render_duration_sec: float = 0.0

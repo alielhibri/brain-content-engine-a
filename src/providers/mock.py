@@ -82,6 +82,14 @@ class MockLLMProvider(LLMProvider):
         t0 = time.perf_counter()
 
         ctx = context or {}
+        if ctx.get("engine") == "script_to_short":
+            return self._generate_script_to_short(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                ctx=ctx,
+                t0=t0,
+            )
+
         num_clips = int(ctx.get("num_clips", 2))
         variants_per_clip = int(ctx.get("variants_per_clip", 5))
         min_dur = float(ctx.get("min_clip_duration_sec", 25.0))
@@ -154,6 +162,132 @@ class MockLLMProvider(LLMProvider):
         content = json.dumps(payload, indent=2)
 
         # Deterministic token approximation (~4 chars/token) with $0.00 actual spend
+        input_tokens = max(1, (len(system_prompt) + len(user_prompt)) // 4)
+        output_tokens = max(1, len(content) // 4)
+        usage = LLMUsage(
+            provider=self.provider_name,
+            model=self.model_name,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=0,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=0.0,
+            latency_sec=round(time.perf_counter() - t0, 4),
+        )
+        return LLMResponse(content=content, parsed_json=payload, usage=usage)
+
+    def _generate_script_to_short(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        ctx: dict[str, Any],
+        t0: float,
+    ) -> LLMResponse:
+        stage = str(ctx.get("pass", "writer"))
+        topic = str(ctx.get("topic", "AI workflow automation"))
+        niche = str(ctx.get("niche", "Tech & AI"))
+        script_idx = int(ctx.get("script_index", 1))
+        variants_per_script = int(ctx.get("variants_per_script", 3))
+        required_hashtags = list(ctx.get("required_hashtags", []))
+        required_disclosures = list(ctx.get("required_disclosures", []))
+
+        if stage == "critic":
+            # Deterministic high score (9/10) for mock runs; tests can override via custom provider
+            score = int(ctx.get("mock_critic_score", 9))
+            payload: dict[str, Any] = {
+                "hook_score": score,
+                "critique_notes": (
+                    "Strong pattern interrupt and curiosity gap."
+                    if score >= 8
+                    else "Hook needs sharper tension in the first 2 seconds."
+                ),
+                "improved_hook": None if score >= 8 else f"Stop everything—this {topic} trick changes the game.",
+            }
+        else:
+            disclosure_str = (" " + " ".join(required_disclosures)) if required_disclosures else ""
+            hashtags = list(dict.fromkeys(required_hashtags + ["#shorts", f"#script{script_idx}"]))
+            variants: list[dict[str, Any]] = []
+            for v_idx in range(1, variants_per_script + 1):
+                tpl = HOOK_TEMPLATES[(v_idx - 1) % len(HOOK_TEMPLATES)]
+                suffix = f" #{v_idx}" if v_idx > len(HOOK_TEMPLATES) else ""
+                style_name = f"{tpl['hook_style']}{suffix}"
+                variants.append(
+                    {
+                        "variant_index": v_idx,
+                        "hook_style": style_name,
+                        "hook_banner_text": f"{tpl['banner_prefix']} (S{script_idx} V{v_idx})",
+                        "opening_sfx": tpl["opening_sfx"],
+                        "visual_variation": tpl["visual_variation"],
+                        "title": f"{topic[:48]} — {tpl['title_prefix']} (S{script_idx} V{v_idx})",
+                        "caption": f"[{niche}] {topic} breakdown ({style_name}).{disclosure_str}".strip(),
+                        "hashtags": hashtags,
+                    }
+                )
+
+            hook_text = (
+                f"Most people completely miss this {topic} breakthrough, and it is costing them hours every single week."
+                if stage != "writer_rewrite"
+                else f"Stop scrolling—this single {topic} shift saves five hours a week starting today."
+            )
+            payload = {
+                "script_index": script_idx,
+                "hook": hook_text,
+                "beats": [
+                    {
+                        "beat_index": 1,
+                        "spoken_text": (
+                            f"First, look at what actually happens when you approach {topic} the old manual way. "
+                            "You burn half your energy switching tabs and repeating steps that software handles in milliseconds."
+                        ),
+                        "visual_card_title": "THE OLD WAY VS NEW WAY",
+                        "visual_card_bullets": [
+                            "Manual: 45 min per batch",
+                            "Automated: under 30 sec",
+                            "Zero extra GPU needed",
+                        ],
+                        "sfx_cue": "whoosh",
+                    },
+                    {
+                        "beat_index": 2,
+                        "spoken_text": (
+                            f"Second, here is the three-part {niche} system top creators use right now. "
+                            "Lock your opening three-second hook, pair it with crisp visual callout cards, "
+                            "and test multiple variants from the exact same core script."
+                        ),
+                        "visual_card_title": "3-STEP RETENTION SYSTEM",
+                        "visual_card_bullets": [
+                            "1. Pattern-interrupt 3s hook",
+                            "2. Timed visual callout cards",
+                            "3. Multi-variant A/B testing",
+                        ],
+                        "sfx_cue": "pop",
+                    },
+                    {
+                        "beat_index": 3,
+                        "spoken_text": (
+                            "Third, track your actual cost per finished video and run every render through an automated "
+                            "quality gate before scheduling so broken frames or silent audio never reach your audience."
+                        ),
+                        "visual_card_title": "ZERO-LEAK QA + COST LEDGER",
+                        "visual_card_bullets": [
+                            "Exact token + TTS tracking",
+                            "1080x1920 deterministic QA",
+                            "Official API scheduling",
+                        ],
+                        "sfx_cue": "impact",
+                    },
+                ],
+                "loop_ending": (
+                    f"And once you plug this back into your daily workflow, you will immediately see why..."
+                ),
+                "title": f"{topic[:60]} — {niche} Breakdown #{script_idx}",
+                "caption": f"{topic} full {niche} breakdown.{disclosure_str}".strip(),
+                "hashtags": hashtags,
+                "variants": variants,
+            }
+
+        content = json.dumps(payload, indent=2)
         input_tokens = max(1, (len(system_prompt) + len(user_prompt)) // 4)
         output_tokens = max(1, len(content) // 4)
         usage = LLMUsage(

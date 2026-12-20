@@ -6,7 +6,9 @@ import argparse
 import sys
 from pathlib import Path
 
-from src.config import load_campaign_config
+from src.config import ResourceConfig, load_campaign_config
+from src.engines.physics_2d import generate_physics_video
+from src.engines.script_to_short import load_niche_template, run_script_to_short
 from src.models import RunManifest
 from src.pipeline import run_pipeline
 from src.providers.base import LLMProvider
@@ -17,6 +19,10 @@ from src.publish.service import PublishBatchReport, publish_from_manifest
 from src.renderers.ffmpeg_renderer import FFmpegRenderer
 from src.research.reel_inbox import import_reel_inbox
 from src.research.youtube_outliers import load_research_config, run_outlier_research
+from src.tts.base import TTSProvider
+from src.tts.gcp_tts import GoogleCloudTTSProvider
+from src.tts.mock import MockTTSProvider
+from src.tts.piper import PiperTTSProvider
 
 
 def _format_summary(manifest: RunManifest, manifest_path: Path) -> str:
@@ -209,6 +215,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="SQLite WAL database path (default: data/content.db)",
     )
 
+    # ---- Subcommand 4: generate-short (Goal 3 Engine B) ----
+    gen_s = sub.add_parser(
+        "generate-short",
+        help="Engine B: Faceless Script-to-Short Factory (2-pass Writer+Critic + commercial-safe TTS)",
+    )
+    gen_s.add_argument("--template", required=True, help="Path to niche template JSON (e.g. templates/tech_ai.json)")
+    gen_s.add_argument("--topic", required=True, help="Topic/angle for the faceless short script(s)")
+    gen_s.add_argument("--broll", required=True, help="Path to B-roll .mp4 file or directory of .mp4 files")
+    gen_s.add_argument("--output-dir", default="output", help="Base output directory (default: output)")
+    gen_s.add_argument("--scripts", type=int, default=None, help="Override template num_scripts (N)")
+    gen_s.add_argument("--variants", type=int, default=None, help="Override template variants_per_script (M)")
+    gen_s.add_argument("--mock-llm", action="store_true", help="Use offline deterministic MockLLMProvider ($0)")
+    gen_s.add_argument("--mock-tts", action="store_true", help="Use offline FFmpeg MockTTSProvider ($0)")
+    gen_s.add_argument(
+        "--tts-provider",
+        choices=["piper", "gcp", "mock"],
+        default="piper",
+        help="Commercial-safe TTS provider (default: piper; overridden by --mock-tts)",
+    )
+    gen_s.add_argument("--piper-model", default=None, help="Path to Piper .onnx voice model (or set PIPER_VOICE_MODEL)")
+    gen_s.add_argument("--gcp-voice", default="en-US-Neural2-J", help="Google Cloud TTS voice name (Neural2/Chirp)")
+    gen_s.add_argument("--deepseek-model", default="deepseek-chat", help="DeepSeek model name (default: deepseek-chat)")
+    gen_s.add_argument("--dry-run", action="store_true", help="Run scripts, TTS, subtitles, and manifest without rendering .mp4")
+    gen_s.add_argument("--cpu-slots", type=int, default=None, help="Override local_cpu_slots concurrency (default: 1)")
+    gen_s.add_argument("--vaapi", action="store_true", default=None, help="Attempt Intel QuickSync h264_vaapi before libx264 fallback")
+    gen_s.add_argument("--no-nice", action="store_true", help="Disable nice -n 19 wrapper on FFmpeg")
+    gen_s.add_argument("--run-id", default=None, help="Optional explicit run ID")
+
+    # ---- Subcommand 5: generate-physics (Goal 3 Engine C) ----
+    gen_p = sub.add_parser(
+        "generate-physics",
+        help="Engine C: Zero-Cost 2D Python Physics Challenge Generator ($0 AI tokens)",
+    )
+    gen_p.add_argument(
+        "--format",
+        required=True,
+        choices=["shrinking_ring_escape", "marble_survival_race"],
+        help="2D physics challenge format",
+    )
+    gen_p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
+    gen_p.add_argument("--duration", type=float, default=28.0, help="Target video duration in seconds (default: 28.0)")
+    gen_p.add_argument("--hook-text", default=None, help="Optional custom top hook title card text")
+    gen_p.add_argument("--output-dir", default="output", help="Base output directory (default: output)")
+    gen_p.add_argument("--no-nice", action="store_true", help="Disable nice -n 19 wrapper on FFmpeg")
+    gen_p.add_argument("--run-id", default=None, help="Optional explicit run ID")
+
     return parser
 
 
@@ -219,6 +271,61 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             return _run_command(args)
+
+        if args.command == "generate-short":
+            template = load_niche_template(
+                args.template,
+                scripts_override=args.scripts,
+                variants_override=args.variants,
+                cpu_slots_override=args.cpu_slots,
+                prefer_vaapi_override=True if args.vaapi else None,
+                use_nice_override=False if args.no_nice else None,
+            )
+            llm_provider: LLMProvider = (
+                MockLLMProvider() if args.mock_llm else DeepSeekProvider(model=args.deepseek_model)
+            )
+            tts_choice = "mock" if args.mock_tts else args.tts_provider
+            tts_provider: TTSProvider
+            if tts_choice == "mock":
+                tts_provider = MockTTSProvider()
+            elif tts_choice == "gcp":
+                tts_provider = GoogleCloudTTSProvider(voice_name=args.gcp_voice)
+            else:
+                tts_provider = PiperTTSProvider(
+                    model_path=args.piper_model,
+                    use_nice=template.resources.use_nice,
+                    nice_level=template.resources.nice_level,
+                )
+            manifest, manifest_path = run_script_to_short(
+                template=template,
+                topic=args.topic,
+                broll_path=Path(args.broll),
+                llm_provider=llm_provider,
+                tts_provider=tts_provider,
+                output_root=Path(args.output_dir),
+                dry_run=bool(args.dry_run),
+                run_id=args.run_id,
+            )
+            print(_format_summary(manifest, manifest_path))
+            if not args.dry_run and not manifest.commercial_validation_gates.finished:
+                return 2
+            return 0
+
+        if args.command == "generate-physics":
+            res_cfg = ResourceConfig(use_nice=not bool(args.no_nice))
+            manifest, manifest_path = generate_physics_video(
+                physics_format=args.format,
+                seed=args.seed,
+                duration_sec=args.duration,
+                hook_text=args.hook_text,
+                output_root=Path(args.output_dir),
+                resources=res_cfg,
+                run_id=args.run_id,
+            )
+            print(_format_summary(manifest, manifest_path))
+            if not manifest.commercial_validation_gates.finished:
+                return 2
+            return 0
 
         if args.command == "publish":
             # Default to dry-run unless --approve is explicitly passed
