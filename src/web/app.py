@@ -850,6 +850,11 @@ def create_app(
 
         # Ensure video output path stays strictly within output_dir and is a non-symlink .mp4
         raw_vp = Path(video.output_path)
+        if not raw_vp.is_absolute():
+            if ".." in raw_vp.parts:
+                raise HTTPException(status_code=403, detail="Video path outside output directory denied")
+            safe_vid_name = _validate_safe_segment(raw_vp.name, "filename")
+            raw_vp = _reject_symlink_chain(out_root, manifest_path.parent.name, "videos", safe_vid_name)
         if raw_vp.is_symlink():
             raise HTTPException(status_code=403, detail="Symlink video target denied")
         resolved_vp = raw_vp.resolve()

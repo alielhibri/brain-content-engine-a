@@ -752,7 +752,7 @@ def run_script_to_short(
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     resolved_run_id = run_id or f"{ts}_engineb_{slug}_{uuid4().hex[:6]}"
 
-    run_dir = output_root / resolved_run_id
+    run_dir = Path(output_root).resolve() / resolved_run_id
     work_dir = run_dir / "_work"
     subtitles_dir = run_dir / "subtitles"
     videos_dir = run_dir / "videos"

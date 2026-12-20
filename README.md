@@ -49,6 +49,10 @@ templates/                        # Engine B swappable niche templates
 ├── tech_ai.json                  # Dark UI callout cards, comparison bullets, affiliate disclosure
 ├── faceless_lifestyle.json       # Editorial product cards, aesthetic typography, ad disclosure
 └── roblox_brainrot.json          # Sticker pop cards, high-energy SFX cues, punchy captions
+
+deploy/
+└── brain-content-ui.service      # Minimal systemd unit for Tailscale Web Review Gallery (user: ali)
+.env.example                      # Clean environment variable template (copy to gitignored .env)
 ```
 
 ## Ubuntu 24.04 Installation (`brain-server`)
@@ -69,9 +73,20 @@ cd brain-content-engine-a
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install -e ".[dev]"
+pip install -e .             # Runtime install (or `pip install -e ".[dev]"` for pytest)
 
-# 4. (Optional) Verify Intel QuickSync VAAPI availability on Intel HD 620
+# 4. Configure environment secrets (.env is gitignored; never commit real tokens)
+cp .env.example .env
+chmod 600 .env
+# Edit .env and set BRAIN_UI_TOKEN (e.g. `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`)
+
+# 5. (Optional) Install systemd service for the Tailscale Control Room (update --host if Tailscale IP changes)
+sudo cp deploy/brain-content-ui.service /etc/systemd/system/brain-content-ui.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now brain-content-ui.service
+sudo systemctl status brain-content-ui.service
+
+# 6. (Optional) Verify Intel QuickSync VAAPI availability on Intel HD 620
 vainfo --display drm --device /dev/dri/renderD128
 ```
 
@@ -211,19 +226,19 @@ python -m src.cli serve \
   --port 8787
 ```
 
-- **Security:** Defaults to `127.0.0.1` (warns if binding `0.0.0.0`), optional constant-time `BRAIN_UI_TOKEN` cookie/Bearer auth, strict path-traversal rejection on `/runs/{run_id}` and `/runs/{run_id}/media/{filename}`, HTTP `Range` (`206 Partial Content`) scrubbing for mobile Safari/Chrome, strict Jinja2 autoescaping on untrusted Reel Inbox text, and live publish blocked unless QA passed + human approved + explicit confirmation checkbox.
+- **Security:** Defaults to `127.0.0.1` (warns on `0.0.0.0` or non-loopback without `BRAIN_UI_TOKEN`), constant-time `BRAIN_UI_TOKEN` Bearer/opaque HMAC-derived `HttpOnly; SameSite=Strict` cookie auth, CSRF token + same-origin enforcement on state-changing requests, strict path-traversal and symlink rejection on `/runs/{run_id}` and `/runs/{run_id}/media/{filename}`, HTTP `Range` (`206 Partial Content`) scrubbing for mobile Safari/Chrome, strict Jinja2 autoescaping + CSP headers on untrusted Reel Inbox text, and live publish blocked unless QA passed + human approved + explicit confirmation checkbox.
 
 ---
 
 ## Verified Test Results & Measured Render Times
 
-Executed with `python3 -m pytest -v` on Ubuntu 24.04 (CPU-only `libx264 -preset veryfast`, `nice -n 19`, `local_cpu_slots=1`):
+Executed with `pytest -q` on Ubuntu 24.04 (CPU-only `libx264 -preset veryfast`, `nice -n 19`, `local_cpu_slots=1`):
 
-- **Full Test Suite:** **`79 passed in 410.64s (0:06:50)`** (100% pass, zero warnings, zero regressions across all 75 existing tests + 4 new Goal 4 tests)
+- **Full Test Suite:** **`90 passed`** (100% pass, zero failures across all 4 Goals + audit regression tests)
   - Engine A core + audit hardening + 120s synthetic `2x3` end-to-end render: **27 passed**
   - Goal 2 official publishing adapters + audit hardening + outlier research & Reel Inbox sanitization: **27 passed**
   - Goal 3 commercial-safe TTS layer + Engine B + Engine C + Goal 3 audit hardening: **21 passed**
-  - Goal 4 Tailscale Web Review Gallery (`BRAIN_UI_TOKEN` auth, path-traversal blocking, XSS escaping, HTTP `Range` 206 streaming on real `.mp4`, SQLite human reviews + rejection reasons, manual commercial gates + EUR/USD revenue, QA + human-approval + dry-run publish enforcement): **4 passed** (plus live server probe against a real Engine C render verifying `200`/`206` on all routes and static assets)
+  - Goal 4 Tailscale Web Review Gallery + security/reliability audit hardening (`BRAIN_UI_TOKEN` auth, CSRF & Origin guards, symlink/path-traversal blocking, XSS escaping & CSP, HTTP `Range` 206 streaming + edge cases, SQLite human reviews + rejection reasons, manual commercial gates + EUR/USD revenue, QA + human-approval + dry-run publish enforcement): **15 passed** (plus fresh isolated-venv `pip install -e .` and 5-step cross-module live smoke test across Engines A/B/C, Research, and authenticated `serve`)
 
 ### Measured End-to-End CPU Render Times (1080x1920 30fps H.264/AAC)
 

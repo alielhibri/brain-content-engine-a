@@ -1,4 +1,4 @@
-"""CLI entrypoint: python -m src.cli <run|publish|research> ..."""
+"""CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research|serve> ..."""
 
 from __future__ import annotations
 
@@ -120,7 +120,7 @@ def _format_publish_summary(report: PublishBatchReport) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.cli",
-        description="Brain Content Division — Engine A + Scheduled Publishing & Outlier Research",
+        description="Brain Content Division — Engines A/B/C, Official Publishing, Outlier Research & Control Room",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

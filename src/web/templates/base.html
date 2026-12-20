@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  {% if csrf_token %}<meta name="csrf-token" content="{{ csrf_token }}">{% endif %}
+  {% if csrf_token and active_nav != 'login' %}<meta name="csrf-token" content="{{ csrf_token }}">{% endif %}
   <title>{% block title %}Brain Content Control Room{% endblock %}</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>

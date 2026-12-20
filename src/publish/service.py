@@ -173,6 +173,11 @@ def publish_from_manifest(
     try:
         for video in selected_videos:
             video_path = Path(video.output_path)
+            if not video_path.is_absolute() and not video_path.is_file() and ".." not in video_path.parts:
+                candidate_vp = m_path.resolve().parent / "videos" / video_path.name
+                if candidate_vp.is_file() and not candidate_vp.is_symlink():
+                    video_path = candidate_vp
+                    video = video.model_copy(update={"output_path": str(candidate_vp)})
             is_valid_file = video_path.is_file() and video_path.stat().st_size > 0
             video_hash = sha256_file(video_path) if is_valid_file else ""
 

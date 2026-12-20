@@ -40,7 +40,7 @@ def run_pipeline(
     active_renderer: Renderer = renderer or FFmpegRenderer()
     resolved_run_id = run_id or _make_run_id(campaign.campaign_name)
 
-    run_dir = output_root / resolved_run_id
+    run_dir = Path(output_root).resolve() / resolved_run_id
     work_dir = run_dir / "_work"
     subtitles_dir = run_dir / "subtitles"
     videos_dir = run_dir / "videos"

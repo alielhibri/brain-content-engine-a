@@ -661,3 +661,51 @@ def test_review_and_gates_input_validation_and_ledger_guards(tmp_path: Path) -> 
         update_manifest_manual_gates(manifest_path, {"published": True})
     with pytest.raises(ValueError):
         update_manifest_published_gate(manifest_path, "false")  # type: ignore[arg-type]
+
+
+def test_login_page_does_not_leak_csrf_token_and_relative_output_path_publish(tmp_path: Path) -> None:
+    out_dir = tmp_path / "output"
+    db_path = tmp_path / "data" / "content.db"
+    run_id = "20261220T120000Z_rel_run"
+    _seed_run(
+        out_dir,
+        run_id=run_id,
+        output_path_override=f"output/{run_id}/videos/clip01_v01.mp4",
+    )
+    run_id_trav = "20261220T120000Z_trav_run"
+    _seed_run(
+        out_dir,
+        run_id=run_id_trav,
+        output_path_override="../outside.mp4",
+    )
+
+    secret = "audit-login-csrf-secret-999"
+    client = TestClient(create_app(output_dir=out_dir, db_path=db_path, ui_token=secret))
+
+    # Unauthenticated /login must NOT expose the derived CSRF token
+    login_html = client.get("/login").text
+    assert 'name="csrf-token"' not in login_html
+
+    # Authenticate and extract CSRF token from authenticated overview page
+    assert client.post("/login", data={"token": secret}, follow_redirects=False).status_code == 303
+    csrf = _extract_csrf(client.get("/").text)
+    hdrs = {"X-CSRF-Token": csrf, "Origin": "http://testserver"}
+
+    # Relative output_path inside run's videos/ resolves cleanly across working directories
+    r_ok = client.post(
+        f"/api/runs/{run_id}/videos/clip01_v01/publish",
+        json={"platform": "youtube"},
+        headers=hdrs,
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ok"] is True
+    assert r_ok.json()["result"]["status"] == "dry_run"
+
+    # Relative traversal path ("..") is still strictly blocked with 403
+    r_trav = client.post(
+        f"/api/runs/{run_id_trav}/videos/clip01_v01/publish",
+        json={"platform": "youtube"},
+        headers=hdrs,
+    )
+    assert r_trav.status_code == 403
+

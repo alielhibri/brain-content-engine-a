@@ -1,0 +1,25 @@
+[Unit]
+Description=Brain Content Division — Tailscale Web Review Gallery & Control Room
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=ali
+Group=ali
+WorkingDirectory=/home/ali/brain-content-engine-a
+EnvironmentFile=/home/ali/brain-content-engine-a/.env
+Environment=PYTHONUNBUFFERED=1
+# Update --host if brain-server's Tailscale IP changes (`tailscale ip -4`).
+ExecStart=/home/ali/brain-content-engine-a/.venv/bin/python -m src.cli serve \
+  --output-dir /home/ali/brain-content-engine-a/output \
+  --db-path /home/ali/brain-content-engine-a/data/content.db \
+  --host 100.73.120.42 \
+  --port 8787
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
