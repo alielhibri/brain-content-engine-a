@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sqlite3
+import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,17 +25,23 @@ class ContentLedger:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
+        live_sql_vals = ", ".join(f"'{s}'" for s in sorted(LIVE_SUCCESS_STATUSES))
         with self._connect() as conn:
             conn.executescript(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS publications (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at TEXT NOT NULL,
@@ -51,6 +61,10 @@ class ContentLedger:
 
                 CREATE INDEX IF NOT EXISTS idx_publications_dedup
                     ON publications (video_sha256, platform, account_id, dry_run, status);
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_publications_live_unique
+                    ON publications (video_sha256, platform, account_id)
+                    WHERE dry_run = 0 AND video_sha256 != '' AND status IN ({live_sql_vals});
 
                 CREATE TABLE IF NOT EXISTS research_references (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,22 +188,15 @@ class ContentLedger:
         content_sha256: str,
         raw_metadata: dict[str, Any] | None = None,
     ) -> tuple[int, bool]:
-        """Insert a sanitized untrusted research reference if not already present.
+        """Insert a sanitized untrusted research reference atomically if not already present.
 
         Returns (row_id, inserted_new).
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT id FROM research_references WHERE content_sha256 = ?",
-                (content_sha256,),
-            ).fetchone()
-            if existing is not None:
-                return int(existing["id"]), False
-
             cur = conn.execute(
                 """
-                INSERT INTO research_references (
+                INSERT OR IGNORE INTO research_references (
                     imported_at, source_type, external_id, creator_handle, url,
                     untrusted_title, untrusted_caption, untrusted_transcript,
                     tags_json, trust_label, content_sha256, raw_metadata_json
@@ -209,7 +216,13 @@ class ContentLedger:
                     json.dumps(raw_metadata or {}, ensure_ascii=False),
                 ),
             )
-            return int(cur.lastrowid), True
+            if cur.rowcount == 1:
+                return int(cur.lastrowid), True
+            existing = conn.execute(
+                "SELECT id FROM research_references WHERE content_sha256 = ?",
+                (content_sha256,),
+            ).fetchone()
+            return (int(existing["id"]) if existing is not None else 0), False
 
     def list_research_references(self, *, source_type: str | None = None) -> list[dict[str, Any]]:
         if source_type is not None:
@@ -224,10 +237,28 @@ class ContentLedger:
 
 
 def update_manifest_published_gate(manifest_path: Path, published: bool = True) -> None:
-    """Update commercial_validation_gates.published in manifest.json atomically."""
+    """Update commercial_validation_gates.published in manifest.json atomically and durably."""
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Manifest JSON root must be an object: {manifest_path}")
     gates = raw.setdefault("commercial_validation_gates", {})
+    if not isinstance(gates, dict):
+        raise ValueError(f"Manifest commercial_validation_gates must be an object: {manifest_path}")
     gates["published"] = bool(published)
-    tmp_path = manifest_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
-    tmp_path.replace(manifest_path)
+    payload = json.dumps(raw, indent=2) + "\n"
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{manifest_path.name}.",
+        suffix=".tmp",
+        dir=str(manifest_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, manifest_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise

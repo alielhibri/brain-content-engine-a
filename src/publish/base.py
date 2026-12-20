@@ -52,6 +52,23 @@ def parse_iso8601_utc(ts: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def redact_secrets(text: str, *secrets: str | None) -> str:
+    """Redact any secret tokens/keys and query-string auth parameters from error/log text."""
+    redacted = str(text)
+    for sec in secrets:
+        if sec and len(sec) >= 4:
+            redacted = redacted.replace(sec, "[REDACTED_SECRET]")
+    # Also scrub common query-string secret parameters if present in URLs
+    import re
+
+    redacted = re.sub(
+        r"(?i)([?&](?:access_token|key|api_key|token|client_secret)=)[^&\s'\"]+",
+        r"\1[REDACTED_SECRET]",
+        redacted,
+    )
+    return redacted
+
+
 def load_secret(
     env_var: str,
     cred_key: str | None = None,
@@ -74,6 +91,8 @@ def load_secret(
 
     if candidate_path is not None and candidate_path.exists():
         data = json.loads(candidate_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Credentials file must contain a JSON object: {candidate_path}")
         lookup_key = cred_key or env_var
         raw = data.get(lookup_key) or data.get(env_var)
         if isinstance(raw, str) and raw.strip():

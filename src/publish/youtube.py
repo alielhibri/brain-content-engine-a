@@ -11,14 +11,17 @@ from typing import Any
 import httpx
 
 from src.models import RenderedVideoRecord
-from src.publish.base import PublishResult, Publisher, load_secret, sha256_file
+from src.publish.base import PublishResult, Publisher, load_secret, redact_secrets, sha256_file
 
 YOUTUBE_UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
 TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+DEFAULT_YT_CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB per YouTube resumable upload spec)
 
 
 def _format_shorts_title(title: str) -> str:
     clean = title.strip()
+    if not clean:
+        return "#Shorts"
     if "#shorts" not in clean.lower():
         if len(clean) + 8 <= 100:
             clean = f"{clean} #Shorts"
@@ -28,13 +31,14 @@ def _format_shorts_title(title: str) -> str:
 
 
 def _format_shorts_description(caption: str, hashtags: list[str]) -> str:
-    tags = list(dict.fromkeys([t if t.startswith("#") else f"#{t}" for t in hashtags if t.strip()]))
+    tags = list(dict.fromkeys([t.strip() if t.strip().startswith("#") else f"#{t.strip()}" for t in hashtags if t.strip()]))
     if not any(t.lower() == "#shorts" for t in tags):
         tags.append("#Shorts")
-    tag_line = " ".join(tags)
     body = caption.strip()
-    if tag_line and tag_line.lower() not in body.lower():
-        return f"{body}\n\n{tag_line}".strip()
+    body_lower = body.lower()
+    missing_tags = [t for t in tags if t.lower() not in body_lower]
+    if missing_tags:
+        return f"{body}\n\n{' '.join(missing_tags)}".strip()
     return body
 
 
@@ -65,6 +69,7 @@ class YouTubeShortsPublisher(Publisher):
         timeout_sec: float = 120.0,
         max_retries: int = 3,
         retry_backoff_sec: float = 1.0,
+        chunk_size_bytes: int = DEFAULT_YT_CHUNK_SIZE,
     ) -> None:
         self.access_token = access_token or load_secret(
             "YOUTUBE_OAUTH_ACCESS_TOKEN", "youtube_access_token", credentials_path
@@ -81,8 +86,9 @@ class YouTubeShortsPublisher(Publisher):
             self.project_verified = project_verified
         self._transport = transport
         self.timeout_sec = timeout_sec
-        self.max_retries = max_retries
+        self.max_retries = max(1, max_retries)
         self.retry_backoff_sec = retry_backoff_sec
+        self.chunk_size_bytes = max(1, chunk_size_bytes)
 
     def validate_credentials(self) -> tuple[bool, list[str]]:
         issues: list[str] = []
@@ -107,21 +113,44 @@ class YouTubeShortsPublisher(Publisher):
         **kwargs: Any,
     ) -> httpx.Response:
         last_exc: Exception | None = None
-        for attempt in range(self.max_retries):
+        attempts = max(1, self.max_retries)
+        for attempt in range(attempts):
             try:
                 resp = client.request(method, url, **kwargs)
-                if resp.status_code in TRANSIENT_HTTP_CODES and attempt + 1 < self.max_retries:
+                if resp.status_code in TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
                     if self.retry_backoff_sec > 0:
                         time.sleep(self.retry_backoff_sec * (2**attempt))
                     continue
                 return resp
             except httpx.HTTPError as exc:
                 last_exc = exc
-                if attempt + 1 < self.max_retries and self.retry_backoff_sec > 0:
+                if attempt + 1 < attempts and self.retry_backoff_sec > 0:
                     time.sleep(self.retry_backoff_sec * (2**attempt))
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("YouTube HTTP request failed after retries")
+
+    def _fail(
+        self,
+        *,
+        video_id: str,
+        video_hash: str,
+        dry_run: bool,
+        schedule_iso: str | None,
+        error: str,
+        warnings: list[str],
+    ) -> PublishResult:
+        return PublishResult(
+            video_id=video_id,
+            video_sha256=video_hash,
+            platform=self.platform,
+            account_id=self.account_id,
+            status="failed",
+            dry_run=dry_run,
+            scheduled_at=schedule_iso,
+            error=redact_secrets(error, self.access_token),
+            warnings=warnings,
+        )
 
     def schedule_or_publish(
         self,
@@ -132,7 +161,8 @@ class YouTubeShortsPublisher(Publisher):
     ) -> PublishResult:
         del options
         video_path = Path(video_entry.output_path)
-        video_hash = sha256_file(video_path) if video_path.exists() else ""
+        is_file = video_path.is_file()
+        video_hash = sha256_file(video_path) if is_file else ""
         warnings: list[str] = []
 
         if not self.project_verified:
@@ -147,15 +177,22 @@ class YouTubeShortsPublisher(Publisher):
             "selfDeclaredMadeForKids": False,
         }
         if schedule_at is not None:
+            if schedule_at.tzinfo is None:
+                return self._fail(
+                    video_id=video_entry.video_id,
+                    video_hash=video_hash,
+                    dry_run=dry_run,
+                    schedule_iso=None,
+                    error="YouTube schedule_at must be timezone-aware (UTC).",
+                    warnings=warnings,
+                )
             sched_utc = schedule_at.astimezone(timezone.utc)
             if sched_utc <= now_utc:
-                return PublishResult(
+                return self._fail(
                     video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform=self.platform,
-                    account_id=self.account_id,
-                    status="failed",
+                    video_hash=video_hash,
                     dry_run=dry_run,
+                    schedule_iso=None,
                     error=f"YouTube publishAt must be in the future (got {sched_utc.isoformat()}).",
                     warnings=warnings,
                 )
@@ -191,103 +228,141 @@ class YouTubeShortsPublisher(Publisher):
 
         ok, cred_msgs = self.validate_credentials()
         if not ok:
-            return PublishResult(
+            return self._fail(
                 video_id=video_entry.video_id,
-                video_sha256=video_hash,
-                platform=self.platform,
-                account_id=self.account_id,
-                status="failed",
+                video_hash=video_hash,
                 dry_run=False,
-                scheduled_at=schedule_iso,
+                schedule_iso=schedule_iso,
                 error="; ".join(cred_msgs),
                 warnings=warnings,
             )
 
-        video_bytes = video_path.read_bytes()
+        if not is_file or video_path.stat().st_size <= 0:
+            return self._fail(
+                video_id=video_entry.video_id,
+                video_hash=video_hash,
+                dry_run=False,
+                schedule_iso=schedule_iso,
+                error=f"Video file missing or empty: {video_path}",
+                warnings=warnings,
+            )
+
+        total_len = video_path.stat().st_size
         init_headers = {
             "Authorization": f"Bearer {self.access_token}",
             "Content-Type": "application/json; charset=UTF-8",
-            "X-Upload-Content-Length": str(len(video_bytes)),
+            "X-Upload-Content-Length": str(total_len),
             "X-Upload-Content-Type": "video/mp4",
         }
 
-        with httpx.Client(transport=self._transport, timeout=self.timeout_sec) as client:
-            init_resp = self._request_with_retry(
-                client,
-                "POST",
-                f"{YOUTUBE_UPLOAD_URL}?uploadType=resumable&part=snippet,status",
-                headers=init_headers,
-                json=payload,
-            )
-            if init_resp.status_code not in (200, 201):
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform=self.platform,
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error=f"YouTube resumable init failed (HTTP {init_resp.status_code}): {init_resp.text[:300]}",
-                    warnings=warnings,
+        try:
+            with httpx.Client(transport=self._transport, timeout=self.timeout_sec) as client:
+                init_resp = self._request_with_retry(
+                    client,
+                    "POST",
+                    f"{YOUTUBE_UPLOAD_URL}?uploadType=resumable&part=snippet,status",
+                    headers=init_headers,
+                    json=payload,
                 )
+                if init_resp.status_code not in (200, 201):
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error=f"YouTube resumable init failed (HTTP {init_resp.status_code}): {init_resp.text[:300]}",
+                        warnings=warnings,
+                    )
 
-            upload_uri = init_resp.headers.get("Location") or init_resp.headers.get("location")
-            if not upload_uri:
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform=self.platform,
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error="YouTube resumable init response missing Location header.",
-                    warnings=warnings,
-                )
+                upload_uri = init_resp.headers.get("Location") or init_resp.headers.get("location")
+                if not upload_uri:
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error="YouTube resumable init response missing Location header.",
+                        warnings=warnings,
+                    )
 
-            upload_resp = self._request_with_retry(
-                client,
-                "PUT",
-                upload_uri,
-                headers={
-                    "Authorization": f"Bearer {self.access_token}",
-                    "Content-Type": "video/mp4",
-                    "Content-Length": str(len(video_bytes)),
-                },
-                content=video_bytes,
-            )
-            if upload_resp.status_code not in (200, 201):
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform=self.platform,
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error=f"YouTube video upload failed (HTTP {upload_resp.status_code}): {upload_resp.text[:300]}",
-                    warnings=warnings,
-                )
+                # Streaming chunked resumable upload (handles single-PUT small files and multi-chunk HTTP 308)
+                final_resp: httpx.Response | None = None
+                with video_path.open("rb") as fh:
+                    offset = 0
+                    while offset < total_len:
+                        chunk = fh.read(self.chunk_size_bytes)
+                        if not chunk:
+                            break
+                        end_byte = offset + len(chunk) - 1
+                        is_last = (offset + len(chunk)) >= total_len
+                        put_headers = {
+                            "Authorization": f"Bearer {self.access_token}",
+                            "Content-Type": "video/mp4",
+                            "Content-Length": str(len(chunk)),
+                        }
+                        if total_len > self.chunk_size_bytes:
+                            put_headers["Content-Range"] = f"bytes {offset}-{end_byte}/{total_len}"
 
-            resp_data = upload_resp.json()
-            yt_video_id = resp_data.get("id")
-            actual_privacy = (resp_data.get("status") or {}).get("privacyStatus", "")
-            if schedule_at is None and actual_privacy == "private":
-                warnings.append(
-                    "YouTube returned privacyStatus='private'. This typically indicates an unverified "
-                    "Google API project lock; complete YouTube API audit to publish publicly."
-                )
+                        upload_resp = self._request_with_retry(
+                            client,
+                            "PUT",
+                            upload_uri,
+                            headers=put_headers,
+                            content=chunk,
+                        )
+                        if not is_last and upload_resp.status_code == 308:
+                            offset += len(chunk)
+                            continue
+                        if upload_resp.status_code in (200, 201):
+                            final_resp = upload_resp
+                            break
+                        return self._fail(
+                            video_id=video_entry.video_id,
+                            video_hash=video_hash,
+                            dry_run=False,
+                            schedule_iso=schedule_iso,
+                            error=f"YouTube video upload failed at byte {offset} (HTTP {upload_resp.status_code}): {upload_resp.text[:300]}",
+                            warnings=warnings,
+                        )
 
-            return PublishResult(
+                if final_resp is None:
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error="YouTube video upload ended without final 200/201 response.",
+                        warnings=warnings,
+                    )
+
+                resp_data = final_resp.json()
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            return self._fail(
                 video_id=video_entry.video_id,
-                video_sha256=video_hash,
-                platform=self.platform,
-                account_id=self.account_id,
-                status="scheduled" if schedule_iso else "published",
+                video_hash=video_hash,
                 dry_run=False,
-                platform_post_id=yt_video_id,
-                scheduled_at=schedule_iso,
+                schedule_iso=schedule_iso,
+                error=f"YouTube upload error: {exc}",
                 warnings=warnings,
-                metadata={"privacy_status": actual_privacy, "youtube_response": resp_data},
             )
+
+        yt_video_id = resp_data.get("id")
+        actual_privacy = (resp_data.get("status") or {}).get("privacyStatus", "")
+        if schedule_at is None and actual_privacy == "private":
+            warnings.append(
+                "YouTube returned privacyStatus='private'. This typically indicates an unverified "
+                "Google API project lock; complete YouTube API audit to publish publicly."
+            )
+
+        return PublishResult(
+            video_id=video_entry.video_id,
+            video_sha256=video_hash,
+            platform=self.platform,
+            account_id=self.account_id,
+            status="scheduled" if schedule_iso else "published",
+            dry_run=False,
+            platform_post_id=yt_video_id,
+            scheduled_at=schedule_iso,
+            warnings=warnings,
+            metadata={"privacy_status": actual_privacy, "youtube_response": resp_data},
+        )

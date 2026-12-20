@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
 from src.models import RenderedVideoRecord
-from src.publish.base import PublishResult, Publisher, load_secret, sha256_file
+from src.publish.base import PublishResult, Publisher, load_secret, redact_secrets, sha256_file
 
 META_GRAPH_BASE = "https://graph.facebook.com/v21.0"
 TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
@@ -19,28 +20,46 @@ TRIAL_ELIGIBILITY_KEYWORDS = (
     "trial_params",
     "trial reel",
     "not eligible",
-    "permission",
     "capability",
     "unsupported post request",
 )
+FB_MIN_SCHEDULE_LEAD_SEC = 600  # Official Meta Reels API minimum: 10 minutes
+FB_MAX_SCHEDULE_LEAD_DAYS = 30  # Official Meta Reels API maximum: 30 days
 
 
 def _format_caption(caption: str, hashtags: list[str]) -> str:
-    tags = " ".join(dict.fromkeys([t if t.startswith("#") else f"#{t}" for t in hashtags if t.strip()]))
+    tags = list(dict.fromkeys([t.strip() if t.strip().startswith("#") else f"#{t.strip()}" for t in hashtags if t.strip()]))
     base = caption.strip()
-    if tags and tags.lower() not in base.lower():
-        return f"{base}\n\n{tags}".strip()
+    base_lower = base.lower()
+    missing = [t for t in tags if t.lower() not in base_lower]
+    if missing:
+        return f"{base}\n\n{' '.join(missing)}".strip()
     return base
 
 
+def _is_valid_public_https_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return False
+    return True
+
+
 def _is_trial_eligibility_error(status_code: int, body_text: str) -> bool:
+    if status_code not in (400, 403):
+        return False
     lower = body_text.lower()
     if any(kw in lower for kw in TRIAL_ELIGIBILITY_KEYWORDS):
         return True
     try:
         err = json.loads(body_text).get("error", {})
         code = int(err.get("code", -1))
-        if code in {10, 100, 200} and ("trial" in str(err.get("message", "")).lower() or status_code in (400, 403)):
+        msg = str(err.get("message", "")).lower()
+        if code in {10, 100, 200} and (
+            "trial" in msg or "eligible" in msg or "capability" in msg or "permission" in msg
+        ):
             return True
     except Exception:
         pass
@@ -57,6 +76,7 @@ def write_trial_reel_handoff_packet(
     """Generate a ready-to-upload manual Instagram Trial Reels handoff packet (JSON + Markdown)."""
     handoff_dir.mkdir(parents=True, exist_ok=True)
     caption_full = _format_caption(video_entry.caption, video_entry.hashtags)
+    safe_api_error = redact_secrets(api_error)
 
     json_path = handoff_dir / f"{video_entry.video_id}_trial_reel_handoff.json"
     md_path = handoff_dir / f"{video_entry.video_id}_trial_reel_handoff.md"
@@ -71,13 +91,13 @@ def write_trial_reel_handoff_packet(
         "caption": caption_full,
         "hashtags": video_entry.hashtags,
         "recommended_schedule_at_utc": schedule_at,
-        "api_fallback_reason": api_error,
+        "api_fallback_reason": safe_api_error,
     }
     json_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
 
     md = (
         f"# Manual Instagram Trial Reel Handoff — `{video_entry.video_id}`\n\n"
-        f"> **Fallback Reason:** Meta Graph API rejected `trial_params` ({api_error}).\n\n"
+        f"> **Fallback Reason:** Meta Graph API rejected `trial_params` ({safe_api_error}).\n\n"
         f"## Upload Checklist\n"
         f"- [ ] Open Instagram App -> **+** -> **Reel**\n"
         f"- [ ] Select video file: `{video_entry.output_path}`\n"
@@ -111,6 +131,7 @@ class MetaReelsPublisher(Publisher):
         timeout_sec: float = 60.0,
         poll_interval_sec: float = 2.0,
         poll_timeout_sec: float = 90.0,
+        max_poll_attempts: int = 120,
         max_retries: int = 3,
         retry_backoff_sec: float = 1.0,
     ) -> None:
@@ -134,7 +155,8 @@ class MetaReelsPublisher(Publisher):
         self.timeout_sec = timeout_sec
         self.poll_interval_sec = poll_interval_sec
         self.poll_timeout_sec = poll_timeout_sec
-        self.max_retries = max_retries
+        self.max_poll_attempts = max(1, max_poll_attempts)
+        self.max_retries = max(1, max_retries)
         self.retry_backoff_sec = retry_backoff_sec
 
     def validate_credentials(self) -> tuple[bool, list[str]]:
@@ -155,21 +177,45 @@ class MetaReelsPublisher(Publisher):
         **kwargs: Any,
     ) -> httpx.Response:
         last_exc: Exception | None = None
-        for attempt in range(self.max_retries):
+        attempts = max(1, self.max_retries)
+        for attempt in range(attempts):
             try:
                 resp = client.request(method, url, **kwargs)
-                if resp.status_code in TRANSIENT_HTTP_CODES and attempt + 1 < self.max_retries:
+                if resp.status_code in TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
                     if self.retry_backoff_sec > 0:
                         time.sleep(self.retry_backoff_sec * (2**attempt))
                     continue
                 return resp
             except httpx.HTTPError as exc:
                 last_exc = exc
-                if attempt + 1 < self.max_retries and self.retry_backoff_sec > 0:
+                if attempt + 1 < attempts and self.retry_backoff_sec > 0:
                     time.sleep(self.retry_backoff_sec * (2**attempt))
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("Meta Graph API request failed after retries")
+
+    def _fail(
+        self,
+        *,
+        video_id: str,
+        video_hash: str,
+        platform: Literal["instagram", "facebook"],
+        dry_run: bool,
+        schedule_iso: str | None,
+        error: str,
+        warnings: list[str] | None = None,
+    ) -> PublishResult:
+        return PublishResult(
+            video_id=video_id,
+            video_sha256=video_hash,
+            platform=platform,
+            account_id=self.account_id,
+            status="failed",
+            dry_run=dry_run,
+            scheduled_at=schedule_iso,
+            error=redact_secrets(error, self.access_token),
+            warnings=warnings or [],
+        )
 
     def _resolve_video_url(self, video_entry: RenderedVideoRecord, options: dict[str, Any]) -> str | None:
         explicit = options.get("media_url")
@@ -185,6 +231,7 @@ class MetaReelsPublisher(Publisher):
         self,
         video_entry: RenderedVideoRecord,
         video_hash: str,
+        schedule_at: datetime | None,
         schedule_iso: str | None,
         dry_run: bool,
         options: dict[str, Any],
@@ -222,181 +269,204 @@ class MetaReelsPublisher(Publisher):
                 metadata={"planned_container": container_payload, "trial_reel": trial_reel},
             )
 
-        ok, issues = self.validate_credentials()
-        if not ok:
-            return PublishResult(
+        # Refuse premature live publication when a future schedule_at is requested
+        if schedule_at is not None and schedule_at.astimezone(timezone.utc) > datetime.now(timezone.utc) + timedelta(seconds=60):
+            return self._fail(
                 video_id=video_entry.video_id,
-                video_sha256=video_hash,
+                video_hash=video_hash,
                 platform="instagram",
-                account_id=self.account_id,
-                status="failed",
                 dry_run=False,
-                scheduled_at=schedule_iso,
-                error="; ".join(issues),
-                warnings=warnings,
-            )
-
-        if not video_url:
-            return PublishResult(
-                video_id=video_entry.video_id,
-                video_sha256=video_hash,
-                platform="instagram",
-                account_id=self.account_id,
-                status="failed",
-                dry_run=False,
-                scheduled_at=schedule_iso,
+                schedule_iso=schedule_iso,
                 error=(
-                    "Instagram Reels API requires a publicly reachable video_url. "
-                    "Pass --media-base-url or set META_MEDIA_BASE_URL."
+                    "Instagram Graph API does not support native future scheduling; refusing premature live "
+                    "publish. Use --dry-run to queue schedule_at in the ledger or omit --schedule-at to publish now."
                 ),
                 warnings=warnings,
             )
 
-        with httpx.Client(transport=self._transport, timeout=self.timeout_sec) as client:
-            # 1. Create media container
-            create_params = {**container_payload, "access_token": self.access_token}
-            create_resp = self._request_with_retry(
-                client,
-                "POST",
-                f"{META_GRAPH_BASE}/{self.ig_account_id}/media",
-                data=create_params,
-            )
-            if create_resp.status_code not in (200, 201):
-                if trial_reel and _is_trial_eligibility_error(create_resp.status_code, create_resp.text):
-                    files = write_trial_reel_handoff_packet(
-                        handoff_dir=handoff_dir,
-                        video_entry=video_entry,
-                        schedule_at=schedule_iso,
-                        api_error=f"HTTP {create_resp.status_code}: {create_resp.text[:250]}",
-                    )
-                    warnings.append(
-                        "Account not eligible/permitted for Instagram trial_params API; "
-                        "generated manual Trial Reels handoff packet."
-                    )
-                    return PublishResult(
-                        video_id=video_entry.video_id,
-                        video_sha256=video_hash,
-                        platform="instagram",
-                        account_id=self.account_id,
-                        status="handoff_required",
-                        dry_run=False,
-                        scheduled_at=schedule_iso,
-                        warnings=warnings,
-                        handoff_files=files,
-                        metadata={"trial_reel_fallback": True},
-                    )
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform="instagram",
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error=f"Instagram container creation failed (HTTP {create_resp.status_code}): {create_resp.text[:300]}",
-                    warnings=warnings,
-                )
-
-            creation_id = create_resp.json().get("id")
-            if not creation_id:
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform="instagram",
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error="Instagram container creation response missing 'id'.",
-                    warnings=warnings,
-                )
-
-            # 2. Poll container processing status with bounded timeout
-            deadline = time.monotonic() + self.poll_timeout_sec
-            status_code_val = "IN_PROGRESS"
-            while True:
-                poll_resp = self._request_with_retry(
-                    client,
-                    "GET",
-                    f"{META_GRAPH_BASE}/{creation_id}",
-                    params={"fields": "status_code,status", "access_token": self.access_token},
-                )
-                if poll_resp.status_code != 200:
-                    return PublishResult(
-                        video_id=video_entry.video_id,
-                        video_sha256=video_hash,
-                        platform="instagram",
-                        account_id=self.account_id,
-                        status="failed",
-                        dry_run=False,
-                        scheduled_at=schedule_iso,
-                        error=f"Instagram status poll failed (HTTP {poll_resp.status_code}): {poll_resp.text[:250]}",
-                        warnings=warnings,
-                    )
-                poll_data = poll_resp.json()
-                status_code_val = str(poll_data.get("status_code", "")).upper()
-                if status_code_val == "FINISHED":
-                    break
-                if status_code_val in {"ERROR", "EXPIRED"}:
-                    return PublishResult(
-                        video_id=video_entry.video_id,
-                        video_sha256=video_hash,
-                        platform="instagram",
-                        account_id=self.account_id,
-                        status="failed",
-                        dry_run=False,
-                        scheduled_at=schedule_iso,
-                        error=f"Instagram container processing failed: {poll_data}",
-                        warnings=warnings,
-                    )
-                if time.monotonic() >= deadline:
-                    return PublishResult(
-                        video_id=video_entry.video_id,
-                        video_sha256=video_hash,
-                        platform="instagram",
-                        account_id=self.account_id,
-                        status="failed",
-                        dry_run=False,
-                        scheduled_at=schedule_iso,
-                        error=f"Instagram container processing timed out after {self.poll_timeout_sec}s (last status={status_code_val}).",
-                        warnings=warnings,
-                    )
-                if self.poll_interval_sec > 0:
-                    time.sleep(self.poll_interval_sec)
-
-            # 3. Publish finished container
-            pub_resp = self._request_with_retry(
-                client,
-                "POST",
-                f"{META_GRAPH_BASE}/{self.ig_account_id}/media_publish",
-                data={"creation_id": creation_id, "access_token": self.access_token},
-            )
-            if pub_resp.status_code not in (200, 201):
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform="instagram",
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error=f"Instagram media_publish failed (HTTP {pub_resp.status_code}): {pub_resp.text[:300]}",
-                    warnings=warnings,
-                )
-
-            post_id = pub_resp.json().get("id")
-            return PublishResult(
+        ok, issues = self.validate_credentials()
+        if not ok:
+            return self._fail(
                 video_id=video_entry.video_id,
-                video_sha256=video_hash,
+                video_hash=video_hash,
                 platform="instagram",
-                account_id=self.account_id,
-                status="published",
                 dry_run=False,
-                platform_post_id=post_id,
-                scheduled_at=schedule_iso,
+                schedule_iso=schedule_iso,
+                error="; ".join(issues),
                 warnings=warnings,
-                metadata={"creation_id": creation_id, "trial_reel": trial_reel},
             )
+
+        if not video_url or not _is_valid_public_https_url(video_url):
+            return self._fail(
+                video_id=video_entry.video_id,
+                video_hash=video_hash,
+                platform="instagram",
+                dry_run=False,
+                schedule_iso=schedule_iso,
+                error=(
+                    "Instagram Reels API requires a publicly reachable HTTPS video_url. "
+                    "Pass --media-base-url https://... or set META_MEDIA_BASE_URL."
+                ),
+                warnings=warnings,
+            )
+
+        auth_headers = {"Authorization": f"Bearer {self.access_token}"}
+
+        try:
+            with httpx.Client(transport=self._transport, timeout=self.timeout_sec) as client:
+                # 1. Create media container
+                create_params = {**container_payload, "access_token": self.access_token}
+                create_resp = self._request_with_retry(
+                    client,
+                    "POST",
+                    f"{META_GRAPH_BASE}/{self.ig_account_id}/media",
+                    data=create_params,
+                )
+                if create_resp.status_code not in (200, 201):
+                    if trial_reel and _is_trial_eligibility_error(create_resp.status_code, create_resp.text):
+                        safe_err = redact_secrets(
+                            f"HTTP {create_resp.status_code}: {create_resp.text[:250]}",
+                            self.access_token,
+                        )
+                        files = write_trial_reel_handoff_packet(
+                            handoff_dir=handoff_dir,
+                            video_entry=video_entry,
+                            schedule_at=schedule_iso,
+                            api_error=safe_err,
+                        )
+                        warnings.append(
+                            "Account not eligible/permitted for Instagram trial_params API; "
+                            "generated manual Trial Reels handoff packet."
+                        )
+                        return PublishResult(
+                            video_id=video_entry.video_id,
+                            video_sha256=video_hash,
+                            platform="instagram",
+                            account_id=self.account_id,
+                            status="handoff_required",
+                            dry_run=False,
+                            scheduled_at=schedule_iso,
+                            warnings=warnings,
+                            handoff_files=files,
+                            metadata={"trial_reel_fallback": True},
+                        )
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        platform="instagram",
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error=f"Instagram container creation failed (HTTP {create_resp.status_code}): {create_resp.text[:300]}",
+                        warnings=warnings,
+                    )
+
+                creation_id = create_resp.json().get("id")
+                if not creation_id:
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        platform="instagram",
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error="Instagram container creation response missing 'id'.",
+                        warnings=warnings,
+                    )
+
+                # 2. Poll container processing status with bounded timeout AND attempt cap (token in header, not URL)
+                deadline = time.monotonic() + self.poll_timeout_sec
+                status_code_val = "IN_PROGRESS"
+                poll_attempts = 0
+                while True:
+                    poll_attempts += 1
+                    poll_resp = self._request_with_retry(
+                        client,
+                        "GET",
+                        f"{META_GRAPH_BASE}/{creation_id}",
+                        headers=auth_headers,
+                        params={"fields": "status_code,status"},
+                    )
+                    if poll_resp.status_code != 200:
+                        return self._fail(
+                            video_id=video_entry.video_id,
+                            video_hash=video_hash,
+                            platform="instagram",
+                            dry_run=False,
+                            schedule_iso=schedule_iso,
+                            error=f"Instagram status poll failed (HTTP {poll_resp.status_code}): {poll_resp.text[:250]}",
+                            warnings=warnings,
+                        )
+                    poll_data = poll_resp.json()
+                    status_code_val = str(poll_data.get("status_code", "")).upper()
+                    if status_code_val == "FINISHED":
+                        break
+                    if status_code_val in {"ERROR", "EXPIRED"}:
+                        return self._fail(
+                            video_id=video_entry.video_id,
+                            video_hash=video_hash,
+                            platform="instagram",
+                            dry_run=False,
+                            schedule_iso=schedule_iso,
+                            error=f"Instagram container processing failed: {poll_data}",
+                            warnings=warnings,
+                        )
+                    if time.monotonic() >= deadline or poll_attempts >= self.max_poll_attempts:
+                        return self._fail(
+                            video_id=video_entry.video_id,
+                            video_hash=video_hash,
+                            platform="instagram",
+                            dry_run=False,
+                            schedule_iso=schedule_iso,
+                            error=(
+                                f"Instagram container processing timed out after {self.poll_timeout_sec}s / "
+                                f"{poll_attempts} polls (last status={status_code_val})."
+                            ),
+                            warnings=warnings,
+                        )
+                    if self.poll_interval_sec > 0:
+                        time.sleep(self.poll_interval_sec)
+
+                # 3. Publish finished container
+                pub_resp = self._request_with_retry(
+                    client,
+                    "POST",
+                    f"{META_GRAPH_BASE}/{self.ig_account_id}/media_publish",
+                    data={"creation_id": creation_id, "access_token": self.access_token},
+                )
+                if pub_resp.status_code not in (200, 201):
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        platform="instagram",
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error=f"Instagram media_publish failed (HTTP {pub_resp.status_code}): {pub_resp.text[:300]}",
+                        warnings=warnings,
+                    )
+
+                post_id = pub_resp.json().get("id")
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            return self._fail(
+                video_id=video_entry.video_id,
+                video_hash=video_hash,
+                platform="instagram",
+                dry_run=False,
+                schedule_iso=schedule_iso,
+                error=f"Instagram publish error: {exc}",
+                warnings=warnings,
+            )
+
+        return PublishResult(
+            video_id=video_entry.video_id,
+            video_sha256=video_hash,
+            platform="instagram",
+            account_id=self.account_id,
+            status="published",
+            dry_run=False,
+            platform_post_id=post_id,
+            scheduled_at=schedule_iso,
+            warnings=warnings,
+            metadata={"creation_id": creation_id, "trial_reel": trial_reel},
+        )
 
     def _publish_facebook(
         self,
@@ -413,7 +483,23 @@ class MetaReelsPublisher(Publisher):
             "video_state": "SCHEDULED" if schedule_at is not None else "PUBLISHED",
         }
         if schedule_at is not None:
-            finish_payload["scheduled_publish_time"] = int(schedule_at.astimezone(timezone.utc).timestamp())
+            now_utc = datetime.now(timezone.utc)
+            sched_utc = schedule_at.astimezone(timezone.utc)
+            min_sched = now_utc + timedelta(seconds=FB_MIN_SCHEDULE_LEAD_SEC)
+            max_sched = now_utc + timedelta(days=FB_MAX_SCHEDULE_LEAD_DAYS)
+            if sched_utc < min_sched or sched_utc > max_sched:
+                return self._fail(
+                    video_id=video_entry.video_id,
+                    video_hash=video_hash,
+                    platform="facebook",
+                    dry_run=dry_run,
+                    schedule_iso=schedule_iso,
+                    error=(
+                        f"Facebook Reels scheduled_publish_time must be between 10 minutes and "
+                        f"30 days in the future (got {sched_utc.isoformat()})."
+                    ),
+                )
+            finish_payload["scheduled_publish_time"] = int(sched_utc.timestamp())
 
         if dry_run:
             return PublishResult(
@@ -429,112 +515,125 @@ class MetaReelsPublisher(Publisher):
 
         ok, issues = self.validate_credentials()
         if not ok:
-            return PublishResult(
+            return self._fail(
                 video_id=video_entry.video_id,
-                video_sha256=video_hash,
+                video_hash=video_hash,
                 platform="facebook",
-                account_id=self.account_id,
-                status="failed",
                 dry_run=False,
-                scheduled_at=schedule_iso,
+                schedule_iso=schedule_iso,
                 error="; ".join(issues),
             )
 
-        video_bytes = Path(video_entry.output_path).read_bytes()
-        with httpx.Client(transport=self._transport, timeout=self.timeout_sec) as client:
-            # 1. Start Facebook Reels upload session
-            start_resp = self._request_with_retry(
-                client,
-                "POST",
-                f"{META_GRAPH_BASE}/{self.fb_page_id}/video_reels",
-                data={"upload_phase": "start", "access_token": self.access_token},
-            )
-            if start_resp.status_code not in (200, 201):
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform="facebook",
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error=f"Facebook Reels start failed (HTTP {start_resp.status_code}): {start_resp.text[:300]}",
-                )
-
-            start_data = start_resp.json()
-            fb_video_id = start_data.get("video_id")
-            upload_url = start_data.get("upload_url")
-            if not fb_video_id or not upload_url:
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform="facebook",
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error="Facebook Reels start response missing video_id or upload_url.",
-                )
-
-            # 2. Upload binary video bytes
-            up_resp = self._request_with_retry(
-                client,
-                "POST",
-                upload_url,
-                headers={
-                    "Authorization": f"OAuth {self.access_token}",
-                    "offset": "0",
-                    "file_size": str(len(video_bytes)),
-                    "Content-Type": "application/octet-stream",
-                },
-                content=video_bytes,
-            )
-            if up_resp.status_code not in (200, 201):
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform="facebook",
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error=f"Facebook Reels binary upload failed (HTTP {up_resp.status_code}): {up_resp.text[:300]}",
-                )
-
-            # 3. Finish & schedule/publish
-            fin_resp = self._request_with_retry(
-                client,
-                "POST",
-                f"{META_GRAPH_BASE}/{self.fb_page_id}/video_reels",
-                data={
-                    **finish_payload,
-                    "video_id": fb_video_id,
-                    "access_token": self.access_token,
-                },
-            )
-            if fin_resp.status_code not in (200, 201):
-                return PublishResult(
-                    video_id=video_entry.video_id,
-                    video_sha256=video_hash,
-                    platform="facebook",
-                    account_id=self.account_id,
-                    status="failed",
-                    dry_run=False,
-                    scheduled_at=schedule_iso,
-                    error=f"Facebook Reels finish failed (HTTP {fin_resp.status_code}): {fin_resp.text[:300]}",
-                )
-
-            return PublishResult(
+        video_path = Path(video_entry.output_path)
+        if not video_path.is_file() or video_path.stat().st_size <= 0:
+            return self._fail(
                 video_id=video_entry.video_id,
-                video_sha256=video_hash,
+                video_hash=video_hash,
                 platform="facebook",
-                account_id=self.account_id,
-                status="scheduled" if schedule_at is not None else "published",
                 dry_run=False,
-                platform_post_id=str(fb_video_id),
-                scheduled_at=schedule_iso,
-                metadata={"facebook_response": fin_resp.json()},
+                schedule_iso=schedule_iso,
+                error=f"Video file missing or empty: {video_path}",
             )
+
+        video_bytes = video_path.read_bytes()
+        try:
+            with httpx.Client(transport=self._transport, timeout=self.timeout_sec) as client:
+                # 1. Start Facebook Reels upload session
+                start_resp = self._request_with_retry(
+                    client,
+                    "POST",
+                    f"{META_GRAPH_BASE}/{self.fb_page_id}/video_reels",
+                    data={"upload_phase": "start", "access_token": self.access_token},
+                )
+                if start_resp.status_code not in (200, 201):
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        platform="facebook",
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error=f"Facebook Reels start failed (HTTP {start_resp.status_code}): {start_resp.text[:300]}",
+                    )
+
+                start_data = start_resp.json()
+                fb_video_id = start_data.get("video_id")
+                upload_url = start_data.get("upload_url")
+                if not fb_video_id or not upload_url:
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        platform="facebook",
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error="Facebook Reels start response missing video_id or upload_url.",
+                    )
+
+                # 2. Upload binary video bytes
+                up_resp = self._request_with_retry(
+                    client,
+                    "POST",
+                    upload_url,
+                    headers={
+                        "Authorization": f"OAuth {self.access_token}",
+                        "offset": "0",
+                        "file_size": str(len(video_bytes)),
+                        "Content-Type": "application/octet-stream",
+                    },
+                    content=video_bytes,
+                )
+                if up_resp.status_code not in (200, 201):
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        platform="facebook",
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error=f"Facebook Reels binary upload failed (HTTP {up_resp.status_code}): {up_resp.text[:300]}",
+                    )
+
+                # 3. Finish & schedule/publish
+                fin_resp = self._request_with_retry(
+                    client,
+                    "POST",
+                    f"{META_GRAPH_BASE}/{self.fb_page_id}/video_reels",
+                    data={
+                        **finish_payload,
+                        "video_id": fb_video_id,
+                        "access_token": self.access_token,
+                    },
+                )
+                if fin_resp.status_code not in (200, 201):
+                    return self._fail(
+                        video_id=video_entry.video_id,
+                        video_hash=video_hash,
+                        platform="facebook",
+                        dry_run=False,
+                        schedule_iso=schedule_iso,
+                        error=f"Facebook Reels finish failed (HTTP {fin_resp.status_code}): {fin_resp.text[:300]}",
+                    )
+
+                fin_data = fin_resp.json()
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            return self._fail(
+                video_id=video_entry.video_id,
+                video_hash=video_hash,
+                platform="facebook",
+                dry_run=False,
+                schedule_iso=schedule_iso,
+                error=f"Facebook Reels publish error: {exc}",
+            )
+
+        return PublishResult(
+            video_id=video_entry.video_id,
+            video_sha256=video_hash,
+            platform="facebook",
+            account_id=self.account_id,
+            status="scheduled" if schedule_at is not None else "published",
+            dry_run=False,
+            platform_post_id=str(fb_video_id),
+            scheduled_at=schedule_iso,
+            metadata={"facebook_response": fin_data},
+        )
 
     def schedule_or_publish(
         self,
@@ -544,12 +643,21 @@ class MetaReelsPublisher(Publisher):
         **options: Any,
     ) -> PublishResult:
         video_path = Path(video_entry.output_path)
-        video_hash = sha256_file(video_path) if video_path.exists() else ""
+        video_hash = sha256_file(video_path) if video_path.is_file() else ""
+        if schedule_at is not None and schedule_at.tzinfo is None:
+            return self._fail(
+                video_id=video_entry.video_id,
+                video_hash=video_hash,
+                platform=self.platform,
+                dry_run=dry_run,
+                schedule_iso=None,
+                error="Meta schedule_at must be timezone-aware (UTC).",
+            )
         schedule_iso = (
             schedule_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if schedule_at is not None
             else None
         )
         if self.platform == "instagram":
-            return self._publish_instagram(video_entry, video_hash, schedule_iso, dry_run, options)
+            return self._publish_instagram(video_entry, video_hash, schedule_at, schedule_iso, dry_run, options)
         return self._publish_facebook(video_entry, video_hash, schedule_at, schedule_iso, dry_run)

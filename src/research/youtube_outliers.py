@@ -8,8 +8,11 @@ computes account-normalized, age-adjusted outlier scores, and writes ranked JSON
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
+import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -17,9 +20,10 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, model_validator
 
-from src.publish.base import load_secret
+from src.publish.base import load_secret, redact_secrets
 
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 # Official YouTube Data API v3 quota unit costs
 YOUTUBE_QUOTA_COSTS: dict[str, int] = {
@@ -30,7 +34,7 @@ YOUTUBE_QUOTA_COSTS: dict[str, int] = {
 }
 
 _ISO_DURATION_RE = re.compile(
-    r"^PT(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?$"
+    r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
 )
 
 
@@ -59,6 +63,7 @@ class OutlierResearchConfig(BaseModel):
     channels: list[ChannelTarget] = Field(..., min_length=1)
     shorts_per_channel: int = Field(default=30, ge=1, le=50)
     max_short_duration_sec: int = Field(default=60, ge=15, le=180)
+    min_channel_shorts: int = Field(default=3, ge=1, le=50)
     daily_quota_cap: int = Field(default=5000, ge=1, le=10000)
     min_outlier_score: float = Field(default=1.5, ge=0.1)
     top_n: int = Field(default=25, ge=1, le=200)
@@ -84,6 +89,7 @@ class ChannelBaseline(BaseModel):
     median_views: float
     median_views_per_hour: float
     median_age_adjusted_rate: float
+    insufficient_baseline: bool = False
 
 
 class ScoredOutlier(BaseModel):
@@ -124,16 +130,71 @@ class OutlierReport(BaseModel):
     outliers: list[ScoredOutlier] = Field(default_factory=list)
 
 
-class YouTubeQuotaTracker:
-    """Deterministic YouTube Data API v3 quota unit counter enforcing daily_quota_cap."""
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
-    def __init__(self, daily_quota_cap: int = 5000) -> None:
+
+class YouTubeQuotaTracker:
+    """Deterministic YouTube Data API v3 quota unit counter enforcing daily_quota_cap.
+
+    Optionally persists cumulative daily usage per UTC date in a JSON state file
+    so repeated runs on the same day cannot silently exceed daily_quota_cap.
+    """
+
+    def __init__(
+        self,
+        daily_quota_cap: int = 5000,
+        *,
+        state_path: Path | None = None,
+        utc_date: str | None = None,
+    ) -> None:
+        if daily_quota_cap < 1:
+            raise ValueError("daily_quota_cap must be >= 1")
         self.daily_quota_cap = daily_quota_cap
+        self.state_path = state_path
+        self.utc_date = utc_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         self.units_used = 0
         self.calls_by_endpoint: dict[str, int] = {}
+        self._load_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and data.get("utc_date") == self.utc_date:
+            self.units_used = max(0, int(data.get("units_used", 0)))
+            raw_calls = data.get("calls_by_endpoint")
+            if isinstance(raw_calls, dict):
+                self.calls_by_endpoint = {str(k): int(v) for k, v in raw_calls.items()}
+
+    def _save_persisted_state(self) -> None:
+        if self.state_path is None:
+            return
+        payload = {
+            "utc_date": self.utc_date,
+            "units_used": self.units_used,
+            "calls_by_endpoint": self.calls_by_endpoint,
+        }
+        _atomic_write_text(self.state_path, json.dumps(payload, indent=2) + "\n")
 
     def consume(self, endpoint: str, units: int | None = None) -> int:
         cost = units if units is not None else YOUTUBE_QUOTA_COSTS.get(endpoint, 1)
+        if cost <= 0:
+            raise ValueError(f"Quota unit cost for {endpoint} must be positive (got {cost})")
         if self.units_used + cost > self.daily_quota_cap:
             raise QuotaCapExceededError(
                 f"YouTube API daily quota cap ({self.daily_quota_cap} units) would be exceeded "
@@ -141,6 +202,7 @@ class YouTubeQuotaTracker:
             )
         self.units_used += cost
         self.calls_by_endpoint[endpoint] = self.calls_by_endpoint.get(endpoint, 0) + 1
+        self._save_persisted_state()
         return self.units_used
 
     def summary(self) -> QuotaSummary:
@@ -153,24 +215,48 @@ class YouTubeQuotaTracker:
 
 
 def parse_iso8601_duration_sec(duration: str) -> int:
-    """Parse YouTube ISO-8601 duration (e.g. 'PT45S', 'PT1M2S') into integer seconds."""
-    m = _ISO_DURATION_RE.match(duration.strip())
+    """Parse YouTube ISO-8601 duration (e.g. 'PT45S', 'PT1M2S', 'P1DT2H') into integer seconds."""
+    raw = (duration or "").strip()
+    if not raw or raw in {"P", "PT"}:
+        return 0
+    m = _ISO_DURATION_RE.match(raw)
     if not m:
         return 0
+    days = int(m.group("days") or 0)
     hours = int(m.group("hours") or 0)
     minutes = int(m.group("minutes") or 0)
     seconds = int(m.group("seconds") or 0)
-    return hours * 3600 + minutes * 60 + seconds
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
-def _parse_utc(ts: str) -> datetime:
-    cleaned = ts.strip()
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_utc(ts: str, *, fallback: datetime | None = None) -> datetime:
+    cleaned = (ts or "").strip()
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
-    dt = datetime.fromisoformat(cleaned)
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        if fallback is not None:
+            return fallback
+        raise
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _escape_md_cell(text: str, max_len: int | None = None) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(text or "")).strip()
+    cleaned = cleaned.replace("|", "\\|").replace("[", "\\[").replace("]", "\\]")
+    if max_len is not None:
+        return cleaned[:max_len]
+    return cleaned
 
 
 def score_channel_outliers(
@@ -179,6 +265,7 @@ def score_channel_outliers(
     now_utc: datetime | None = None,
     age_decay_exponent: float = 0.65,
     min_outlier_score: float = 1.5,
+    min_channel_shorts: int = 3,
     top_n: int = 25,
 ) -> tuple[list[ChannelBaseline], list[ScoredOutlier]]:
     """Compute account-normalized, age-adjusted outlier scores across channels.
@@ -189,8 +276,8 @@ def score_channel_outliers(
       channel_baseline = max(1.0, median(age_adjusted_rate for channel Shorts))
       outlier_score = age_adjusted_rate / channel_baseline
 
-    This ensures a small channel's 10x breakout Short decisively outranks a large
-    channel's 0.5x underperforming Short, while normalizing fairly across video age.
+    Channels with fewer than `min_channel_shorts` sampled Shorts still get a baseline
+    entry (with `insufficient_baseline=True`) without flagging noisy outliers or crashing.
     """
     ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     baselines: list[ChannelBaseline] = []
@@ -202,7 +289,7 @@ def score_channel_outliers(
 
         metrics: list[tuple[ShortVideoSample, float, float, float]] = []
         for v in videos:
-            pub_dt = _parse_utc(v.published_at)
+            pub_dt = _parse_utc(v.published_at, fallback=ref_now)
             age_hours = max(1.0, (ref_now - pub_dt).total_seconds() / 3600.0)
             vph = v.view_count / age_hours
             adj_rate = v.view_count / (age_hours**age_decay_exponent)
@@ -212,6 +299,7 @@ def score_channel_outliers(
         med_vph = float(statistics.median(vph for _, _, vph, _ in metrics))
         med_adj = max(1.0, float(statistics.median(adj for _, _, _, adj in metrics)))
         ch_title = videos[0].channel_title
+        insufficient = len(videos) < max(1, min_channel_shorts)
 
         baselines.append(
             ChannelBaseline(
@@ -221,8 +309,12 @@ def score_channel_outliers(
                 median_views=round(med_views, 2),
                 median_views_per_hour=round(med_vph, 2),
                 median_age_adjusted_rate=round(med_adj, 3),
+                insufficient_baseline=insufficient,
             )
         )
+
+        if insufficient:
+            continue
 
         for v, age_hours, vph, adj_rate in metrics:
             score = round(adj_rate / med_adj, 3)
@@ -317,36 +409,87 @@ def _generate_mock_samples(
     return samples_by_channel
 
 
+def _yt_get_json(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, Any],
+    api_key: str,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 0.5,
+) -> dict[str, Any]:
+    """Perform a YouTube Data API v3 GET request with X-Goog-Api-Key header, retry, and secret redaction."""
+    headers = {"X-Goog-Api-Key": api_key}
+    attempts = max(1, max_retries)
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            resp = client.get(url, params=params, headers=headers)
+            if resp.status_code in TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
+                if retry_backoff_sec > 0:
+                    time.sleep(retry_backoff_sec * (2**attempt))
+                continue
+            if resp.status_code != 200:
+                safe_body = redact_secrets(resp.text[:300], api_key)
+                raise RuntimeError(f"YouTube API request to {url} failed (HTTP {resp.status_code}): {safe_body}")
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise RuntimeError(f"YouTube API request to {url} returned non-object JSON")
+            return data
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts and retry_backoff_sec > 0:
+                time.sleep(retry_backoff_sec * (2**attempt))
+        except ValueError as exc:
+            raise RuntimeError(
+                redact_secrets(f"YouTube API returned invalid JSON from {url}: {exc}", api_key)
+            ) from exc
+    raise RuntimeError(
+        redact_secrets(f"YouTube API request to {url} failed after {attempts} attempts: {last_exc}", api_key)
+    )
+
+
 def _fetch_live_channel_shorts(
     config: OutlierResearchConfig,
     api_key: str,
     quota: YouTubeQuotaTracker,
     transport: httpx.BaseTransport | None = None,
+    retry_backoff_sec: float = 0.5,
 ) -> dict[str, list[ShortVideoSample]]:
     """Fetch latest Shorts per channel via official YouTube Data API v3 (channels -> playlistItems -> videos)."""
     samples_by_channel: dict[str, list[ShortVideoSample]] = {}
+    seen_channel_ids: set[str] = set()
 
     with httpx.Client(transport=transport, timeout=30.0) as client:
         for ch in config.channels:
+            if ch.channel_id and ch.channel_id in seen_channel_ids:
+                continue
+
             # 1. Resolve channel ID & uploads playlist ID (1 quota unit)
             quota.consume("channels.list", 1)
-            ch_params: dict[str, Any] = {
-                "part": "snippet,contentDetails",
-                "key": api_key,
-            }
+            ch_params: dict[str, Any] = {"part": "snippet,contentDetails"}
             if ch.channel_id:
                 ch_params["id"] = ch.channel_id
             else:
                 ch_params["forHandle"] = (ch.handle or "").lstrip("@")
 
-            ch_resp = client.get(f"{YOUTUBE_API_BASE}/channels", params=ch_params)
-            ch_resp.raise_for_status()
-            items = ch_resp.json().get("items") or []
+            ch_data = _yt_get_json(
+                client,
+                f"{YOUTUBE_API_BASE}/channels",
+                params=ch_params,
+                api_key=api_key,
+                retry_backoff_sec=retry_backoff_sec,
+            )
+            items = ch_data.get("items") or []
             if not items:
                 continue
 
             ch_item = items[0]
             resolved_id = ch_item["id"]
+            if resolved_id in seen_channel_ids:
+                continue
+            seen_channel_ids.add(resolved_id)
+
             ch_title = (ch_item.get("snippet") or {}).get("title") or ch.label or resolved_id
             uploads_playlist = (
                 (ch_item.get("contentDetails") or {})
@@ -356,21 +499,22 @@ def _fetch_live_channel_shorts(
             if not uploads_playlist:
                 continue
 
-            # 2. Fetch recent uploads video IDs from uploads playlist (1 quota unit per page, up to 50)
+            # 2. Fetch recent uploads video IDs from uploads playlist (1 quota unit, up to 50)
             quota.consume("playlistItems.list", 1)
-            pl_resp = client.get(
+            pl_data = _yt_get_json(
+                client,
                 f"{YOUTUBE_API_BASE}/playlistItems",
                 params={
                     "part": "contentDetails",
                     "playlistId": uploads_playlist,
                     "maxResults": min(50, max(config.shorts_per_channel, 30)),
-                    "key": api_key,
                 },
+                api_key=api_key,
+                retry_backoff_sec=retry_backoff_sec,
             )
-            pl_resp.raise_for_status()
             video_ids = [
                 it["contentDetails"]["videoId"]
-                for it in (pl_resp.json().get("items") or [])
+                for it in (pl_data.get("items") or [])
                 if (it.get("contentDetails") or {}).get("videoId")
             ]
             if not video_ids:
@@ -378,18 +522,19 @@ def _fetch_live_channel_shorts(
 
             # 3. Fetch video stats & durations in a single batched videos.list call (1 quota unit)
             quota.consume("videos.list", 1)
-            vid_resp = client.get(
+            vid_data = _yt_get_json(
+                client,
                 f"{YOUTUBE_API_BASE}/videos",
                 params={
                     "part": "snippet,contentDetails,statistics",
                     "id": ",".join(video_ids[:50]),
-                    "key": api_key,
                 },
+                api_key=api_key,
+                retry_backoff_sec=retry_backoff_sec,
             )
-            vid_resp.raise_for_status()
 
             shorts: list[ShortVideoSample] = []
-            for v_item in vid_resp.json().get("items") or []:
+            for v_item in vid_data.get("items") or []:
                 dur_sec = parse_iso8601_duration_sec(
                     (v_item.get("contentDetails") or {}).get("duration", "")
                 )
@@ -403,11 +548,11 @@ def _fetch_live_channel_shorts(
                         channel_id=resolved_id,
                         channel_title=ch_title,
                         title=snippet.get("title", ""),
-                        published_at=snippet.get("publishedAt", datetime.now(timezone.utc).isoformat()),
+                        published_at=snippet.get("publishedAt") or datetime.now(timezone.utc).isoformat(),
                         duration_sec=dur_sec,
-                        view_count=int(stats.get("viewCount", 0)),
-                        like_count=int(stats.get("likeCount", 0)),
-                        comment_count=int(stats.get("commentCount", 0)),
+                        view_count=_safe_int(stats.get("viewCount", 0)),
+                        like_count=_safe_int(stats.get("likeCount", 0)),
+                        comment_count=_safe_int(stats.get("commentCount", 0)),
                     )
                 )
                 if len(shorts) >= config.shorts_per_channel:
@@ -436,9 +581,10 @@ def render_outlier_markdown(report: OutlierReport) -> str:
         "| :---: | :---: | :--- | ---: | ---: | ---: | :--- |",
     ]
     for o in report.outliers:
-        safe_title = o.title.replace("|", "\\|")[:72]
+        safe_title = _escape_md_cell(o.title, max_len=72)
+        safe_ch = _escape_md_cell(o.channel_title, max_len=48)
         lines.append(
-            f"| #{o.rank} | **{o.outlier_score:.2f}x** | {o.channel_title} | "
+            f"| #{o.rank} | **{o.outlier_score:.2f}x** | {safe_ch} | "
             f"{o.view_count:,} | {o.age_hours:.1f} | {o.views_per_hour:,.1f} | [{safe_title}]({o.url}) |"
         )
 
@@ -447,13 +593,17 @@ def render_outlier_markdown(report: OutlierReport) -> str:
         lines.append("_No Shorts exceeded the configured `min_outlier_score` threshold._")
     else:
         for o in report.outliers:
-            lines.append(f"- **#{o.rank} [{o.title}]({o.url})** (`{o.channel_title}`): {o.why_flagged}.")
+            safe_title = _escape_md_cell(o.title, max_len=120)
+            safe_ch = _escape_md_cell(o.channel_title, max_len=64)
+            lines.append(f"- **#{o.rank} [{safe_title}]({o.url})** (`{safe_ch}`): {o.why_flagged}.")
 
     lines.extend(["", "## Channel Baselines", ""])
     for ch in report.channel_baselines:
+        safe_ch = _escape_md_cell(ch.channel_title, max_len=64)
+        note = " _(insufficient Shorts for outlier baseline)_" if ch.insufficient_baseline else ""
         lines.append(
-            f"- **{ch.channel_title}** (`{ch.channel_id}`): {ch.sampled_shorts} Shorts sampled | "
-            f"median `{ch.median_views:,.0f}` views | median `{ch.median_views_per_hour:,.1f}` views/hr"
+            f"- **{safe_ch}** (`{ch.channel_id}`): {ch.sampled_shorts} Shorts sampled | "
+            f"median `{ch.median_views:,.0f}` views | median `{ch.median_views_per_hour:,.1f}` views/hr{note}"
         )
     return "\n".join(lines) + "\n"
 
@@ -474,10 +624,24 @@ def run_outlier_research(
     credentials_path: Path | None = None,
     transport: httpx.BaseTransport | None = None,
     now_utc: datetime | None = None,
+    quota_state_path: Path | None = None,
+    retry_backoff_sec: float = 0.5,
 ) -> tuple[OutlierReport, Path, Path]:
     """Run the YouTube Shorts outlier tracker and write JSON + Markdown reports."""
     ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    quota = YouTubeQuotaTracker(daily_quota_cap=config.daily_quota_cap)
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    date_str = ref_now.strftime("%Y-%m-%d")
+
+    effective_quota_state = quota_state_path
+    if effective_quota_state is None and not mock_api:
+        effective_quota_state = out_root / ".youtube_quota_state.json"
+
+    quota = YouTubeQuotaTracker(
+        daily_quota_cap=config.daily_quota_cap,
+        state_path=effective_quota_state,
+        utc_date=date_str,
+    )
 
     if mock_api:
         samples = _generate_mock_samples(config, ref_now, quota)
@@ -487,13 +651,20 @@ def run_outlier_research(
             raise ValueError(
                 "YOUTUBE_API_KEY is not set. Export YOUTUBE_API_KEY or run with --mock-api."
             )
-        samples = _fetch_live_channel_shorts(config, resolved_key, quota, transport=transport)
+        samples = _fetch_live_channel_shorts(
+            config,
+            resolved_key,
+            quota,
+            transport=transport,
+            retry_backoff_sec=retry_backoff_sec,
+        )
 
     baselines, outliers = score_channel_outliers(
         samples,
         now_utc=ref_now,
         age_decay_exponent=config.age_decay_exponent,
         min_outlier_score=config.min_outlier_score,
+        min_channel_shorts=config.min_channel_shorts,
         top_n=config.top_n,
     )
 
@@ -506,14 +677,11 @@ def run_outlier_research(
         outliers=outliers,
     )
 
-    out_root = Path(output_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-    slug = "".join(c if c.isalnum() else "_" for c in config.niche_name.lower()).strip("_")
-    date_str = ref_now.strftime("%Y-%m-%d")
+    slug = "".join(c if c.isalnum() else "_" for c in config.niche_name.lower()).strip("_") or "niche"
 
     json_path = out_root / f"outliers_{slug}_{date_str}.json"
     md_path = out_root / f"outliers_{slug}_{date_str}.md"
 
-    json_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    md_path.write_text(render_outlier_markdown(report), encoding="utf-8")
+    _atomic_write_text(json_path, report.model_dump_json(indent=2) + "\n")
+    _atomic_write_text(md_path, render_outlier_markdown(report))
     return report, json_path, md_path

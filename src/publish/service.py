@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,6 +15,7 @@ from src.publish.base import (
     PublishResult,
     Publisher,
     parse_iso8601_utc,
+    redact_secrets,
     sha256_file,
 )
 from src.publish.ledger import ContentLedger, DEFAULT_DB_PATH, update_manifest_published_gate
@@ -60,12 +61,15 @@ def _check_campaign_disclosures_and_hashtags(
 
     req_hashtags = campaign_dict.get("required_hashtags") or []
     video_tags_lower = {
-        (t if t.startswith("#") else f"#{t}").lower()
+        (t.strip() if t.strip().startswith("#") else f"#{t.strip()}").lower()
         for t in (video.hashtags or [])
         if str(t).strip()
     }
     for tag in req_hashtags:
-        norm = (tag if str(tag).startswith("#") else f"#{tag}").lower()
+        clean_tag = str(tag).strip()
+        if not clean_tag:
+            continue
+        norm = (clean_tag if clean_tag.startswith("#") else f"#{clean_tag}").lower()
         if norm not in video_tags_lower and norm not in caption_lower:
             missing.append(f"missing required hashtag '{norm}'")
 
@@ -131,7 +135,11 @@ def publish_from_manifest(
     if isinstance(schedule_at, str) and schedule_at.strip():
         parsed_schedule = parse_iso8601_utc(schedule_at)
     elif isinstance(schedule_at, datetime):
-        parsed_schedule = schedule_at
+        if schedule_at.tzinfo is None:
+            raise ValueError(
+                "schedule_at datetime must be timezone-aware (e.g. timezone.utc)."
+            )
+        parsed_schedule = schedule_at.astimezone(timezone.utc)
 
     active_publisher = publisher or create_publisher(
         platform,
@@ -142,6 +150,12 @@ def publish_from_manifest(
 
     selected_videos = manifest.videos
     if video_ids:
+        available_ids = {v.video_id for v in manifest.videos}
+        unknown_ids = sorted(set(video_ids) - available_ids)
+        if unknown_ids:
+            raise ValueError(
+                f"Unknown video_id(s) not present in manifest {m_path}: {', '.join(unknown_ids)}"
+            )
         wanted = set(video_ids)
         selected_videos = [v for v in selected_videos if v.video_id in wanted]
 
@@ -156,102 +170,125 @@ def publish_from_manifest(
 
     any_live_success = False
 
-    for video in selected_videos:
-        video_path = Path(video.output_path)
-        video_hash = sha256_file(video_path) if video_path.exists() else ""
+    try:
+        for video in selected_videos:
+            video_path = Path(video.output_path)
+            is_valid_file = video_path.is_file() and video_path.stat().st_size > 0
+            video_hash = sha256_file(video_path) if is_valid_file else ""
 
-        # Gate 1: Mandatory QA pass check (never publish a video that failed src/qa.py)
-        if not video.qa.passed:
-            res = PublishResult(
-                video_id=video.video_id,
+            # Gate 1: Mandatory QA pass check (never publish a video that failed src/qa.py or errored during render)
+            if not video.qa.passed or video.render_error:
+                err_detail = "; ".join(video.qa.errors) or video.render_error or "qa.passed=False"
+                res = PublishResult(
+                    video_id=video.video_id,
+                    video_sha256=video_hash,
+                    platform=platform,
+                    account_id=active_publisher.account_id,
+                    status="rejected_qa",
+                    dry_run=effective_dry_run,
+                    error=f"Blocked by QA gate: video failed deterministic QA ({err_detail}).",
+                )
+                active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
+                report.results.append(res)
+                continue
+
+            # Gate 2: Video file must exist as a non-empty regular file on disk
+            if not is_valid_file:
+                res = PublishResult(
+                    video_id=video.video_id,
+                    video_sha256="",
+                    platform=platform,
+                    account_id=active_publisher.account_id,
+                    status="failed",
+                    dry_run=effective_dry_run,
+                    error=f"Video file missing or empty on disk: {video_path}",
+                )
+                active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
+                report.results.append(res)
+                continue
+
+            # Gate 3: Campaign disclosure & required hashtag verification
+            disc_ok, missing_items = _check_campaign_disclosures_and_hashtags(video, manifest.campaign)
+            if not disc_ok:
+                res = PublishResult(
+                    video_id=video.video_id,
+                    video_sha256=video_hash,
+                    platform=platform,
+                    account_id=active_publisher.account_id,
+                    status="rejected_disclosure",
+                    dry_run=effective_dry_run,
+                    error=f"Blocked by campaign compliance check: {', '.join(missing_items)}.",
+                )
+                active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
+                report.results.append(res)
+                continue
+
+            # Gate 4: Duplicate-upload guard (same video SHA-256 + platform + account)
+            existing = active_ledger.has_live_publication(
                 video_sha256=video_hash,
                 platform=platform,
                 account_id=active_publisher.account_id,
-                status="rejected_qa",
-                dry_run=effective_dry_run,
-                error=f"Blocked by QA gate: video failed deterministic QA ({'; '.join(video.qa.errors) or 'qa.passed=False'}).",
             )
+            if existing is not None:
+                res = PublishResult(
+                    video_id=video.video_id,
+                    video_sha256=video_hash,
+                    platform=platform,
+                    account_id=active_publisher.account_id,
+                    status="skipped_duplicate",
+                    dry_run=effective_dry_run,
+                    platform_post_id=existing.get("platform_post_id"),
+                    scheduled_at=existing.get("scheduled_at"),
+                    warnings=[
+                        f"Duplicate upload prevented: video SHA-256 already {existing['status']} "
+                        f"on {platform}/{active_publisher.account_id} (post_id={existing.get('platform_post_id')})."
+                    ],
+                )
+                active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
+                report.results.append(res)
+                continue
+
+            # Execute publisher adapter with exception isolation so partial batch successes are preserved
+            try:
+                res = active_publisher.schedule_or_publish(
+                    video,
+                    schedule_at=parsed_schedule,
+                    dry_run=effective_dry_run,
+                    trial_reel=trial_reel,
+                    post_mode=post_mode,
+                    media_base_url=media_base_url,
+                    handoff_dir=handoff_dir,
+                )
+            except Exception as exc:
+                secret_token = getattr(active_publisher, "access_token", None)
+                res = PublishResult(
+                    video_id=video.video_id,
+                    video_sha256=video_hash,
+                    platform=platform,
+                    account_id=active_publisher.account_id,
+                    status="failed",
+                    dry_run=effective_dry_run,
+                    scheduled_at=(
+                        parsed_schedule.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if parsed_schedule is not None
+                        else None
+                    ),
+                    error=redact_secrets(f"Publisher adapter error: {exc}", secret_token),
+                )
+
+            if not res.video_sha256:
+                res.video_sha256 = video_hash
+            if effective_dry_run:
+                res.dry_run = True
+
             active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
             report.results.append(res)
-            continue
 
-        # Gate 2: Video file must exist on disk
-        if not video_path.exists() or video_path.stat().st_size == 0:
-            res = PublishResult(
-                video_id=video.video_id,
-                video_sha256="",
-                platform=platform,
-                account_id=active_publisher.account_id,
-                status="failed",
-                dry_run=effective_dry_run,
-                error=f"Video file missing or empty on disk: {video_path}",
-            )
-            active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
-            report.results.append(res)
-            continue
-
-        # Gate 3: Campaign disclosure & required hashtag verification
-        disc_ok, missing_items = _check_campaign_disclosures_and_hashtags(video, manifest.campaign)
-        if not disc_ok:
-            res = PublishResult(
-                video_id=video.video_id,
-                video_sha256=video_hash,
-                platform=platform,
-                account_id=active_publisher.account_id,
-                status="rejected_disclosure",
-                dry_run=effective_dry_run,
-                error=f"Blocked by campaign compliance check: {', '.join(missing_items)}.",
-            )
-            active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
-            report.results.append(res)
-            continue
-
-        # Gate 4: Duplicate-upload guard (same video SHA-256 + platform + account)
-        existing = active_ledger.has_live_publication(
-            video_sha256=video_hash,
-            platform=platform,
-            account_id=active_publisher.account_id,
-        )
-        if existing is not None:
-            res = PublishResult(
-                video_id=video.video_id,
-                video_sha256=video_hash,
-                platform=platform,
-                account_id=active_publisher.account_id,
-                status="skipped_duplicate",
-                dry_run=effective_dry_run,
-                platform_post_id=existing.get("platform_post_id"),
-                scheduled_at=existing.get("scheduled_at"),
-                warnings=[
-                    f"Duplicate upload prevented: video SHA-256 already {existing['status']} "
-                    f"on {platform}/{active_publisher.account_id} (post_id={existing.get('platform_post_id')})."
-                ],
-            )
-            active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
-            report.results.append(res)
-            continue
-
-        # Execute publisher adapter
-        res = active_publisher.schedule_or_publish(
-            video,
-            schedule_at=parsed_schedule,
-            dry_run=effective_dry_run,
-            trial_reel=trial_reel,
-            post_mode=post_mode,
-            media_base_url=media_base_url,
-            handoff_dir=handoff_dir,
-        )
-        if not res.video_sha256:
-            res.video_sha256 = video_hash
-
-        active_ledger.record_publication(run_id=manifest.run_id, manifest_path=m_path, result=res)
-        report.results.append(res)
-
-        if not effective_dry_run and res.status in LIVE_SUCCESS_STATUSES:
-            any_live_success = True
-
-    if any_live_success:
-        update_manifest_published_gate(m_path, published=True)
-        report.manifest_published_gate_updated = True
+            if not effective_dry_run and res.status in LIVE_SUCCESS_STATUSES:
+                any_live_success = True
+    finally:
+        if any_live_success:
+            update_manifest_published_gate(m_path, published=True)
+            report.manifest_published_gate_updated = True
 
     return report
