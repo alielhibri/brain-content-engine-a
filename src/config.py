@@ -21,6 +21,7 @@ class FramingMode(str, Enum):
     STREAMER_SPLIT = "streamer_split"
     PODCAST_CENTER = "podcast_center"
     PODCAST_SMART = "podcast_smart"
+    PODCAST_SPLIT = "podcast_split"
 
 
 class FacecamBox(BaseModel):

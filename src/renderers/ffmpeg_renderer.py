@@ -189,14 +189,25 @@ def _watermark_overlay_expr(wm: WatermarkConfig) -> str:
 
 from dataclasses import dataclass
 import statistics
-from typing import Literal
+from typing import Any, Literal
+
+
+@dataclass(frozen=True)
+class CameraSegment:
+    """A stable horizontal crop segment in clip-relative seconds [t_start, t_end]."""
+
+    t_start: float
+    t_end: float
+    center_x: float
+    crop_x_px: int
 
 
 @dataclass(frozen=True)
 class SmartFramingPlan:
-    """Result of lightweight CPU face-aware analysis for podcast_smart mode."""
+    """Result of lightweight CPU face-aware / dynamic speaker analysis."""
 
     layout: Literal[
+        "dynamic_track",
         "two_person_split",
         "single_face_center",
         "zero_face_blur_letterbox",
@@ -208,31 +219,289 @@ class SmartFramingPlan:
     sampled_frames: int = 0
     two_face_ratio: float = 0.0
     single_face_ratio: float = 0.0
+    frame_width: int = 1280
+    frame_height: int = 720
+    crop_width: int = 404
+    crop_height: int = 720
+    segments: tuple[CameraSegment, ...] = ()
 
 
-def analyze_clip_smart_framing(
+def _box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx2, by2 = bx1 + bw, by1 + bh
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    union = (aw * ah) + (bw * bh) - inter
+    return inter / float(union) if union > 0 else 0.0
+
+
+def _nms_face_boxes(
+    boxes: list[tuple[int, int, int, int]],
+    iou_thresh: float = 0.35,
+) -> list[tuple[int, int, int, int]]:
+    """Deduplicate overlapping multi-cascade detections via area-sorted IoU NMS."""
+    if not boxes:
+        return []
+    ranked = sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)
+    kept: list[tuple[int, int, int, int]] = []
+    for box in ranked:
+        if all(_box_iou(box, prev) < iou_thresh for prev in kept):
+            kept.append(box)
+    return kept
+
+
+def score_lower_face_motion(
+    prev_gray: Any,
+    curr_gray: Any,
+    box: tuple[int, int, int, int],
+) -> float:
+    """Measure frame-to-frame grayscale difference energy in the lower 40% (mouth/jaw) of a face box."""
+    import numpy as np
+
+    h_img, w_img = curr_gray.shape[:2]
+    x, y, w, h = box
+    x0 = max(0, x)
+    x1 = min(w_img, x + w)
+    y0 = max(0, y + int(h * 0.60))
+    y1 = min(h_img, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    diff = np.abs(
+        curr_gray[y0:y1, x0:x1].astype(np.float32) - prev_gray[y0:y1, x0:x1].astype(np.float32)
+    )
+    return float(np.mean(diff))
+
+
+def detect_motion_centroid_x(
+    prev_gray: Any,
+    curr_gray: Any,
+    *,
+    pixel_diff_thresh: float = 18.0,
+    min_motion_ratio: float = 0.005,
+) -> float | None:
+    """Return normalized horizontal centroid (0..1) of significant foreground motion, or None."""
+    import numpy as np
+
+    diff = np.abs(curr_gray.astype(np.float32) - prev_gray.astype(np.float32))
+    mask = diff >= pixel_diff_thresh
+    motion_pixels = int(np.count_nonzero(mask))
+    total_pixels = int(mask.size)
+    if total_pixels == 0 or (motion_pixels / float(total_pixels)) < min_motion_ratio:
+        return None
+    col_weights = np.sum(mask, axis=0).astype(np.float64)
+    total_w = float(np.sum(col_weights))
+    if total_w <= 0.0:
+        return None
+    xs = np.arange(mask.shape[1], dtype=np.float64)
+    cx = float(np.sum(xs * col_weights) / total_w)
+    return max(0.0, min(1.0, cx / float(mask.shape[1])))
+
+
+def _center_x_to_crop_x(center_x: float, frame_width: int, crop_width: int) -> int:
+    max_x = max(0, frame_width - crop_width)
+    raw_x = center_x * float(frame_width) - (crop_width / 2.0)
+    return int(round(max(0.0, min(float(max_x), raw_x))))
+
+
+def stabilize_camera_timeline(
+    samples: list[tuple[float, float]],
+    *,
+    clip_duration_sec: float,
+    frame_width: int,
+    frame_height: int,
+    deadband_norm: float = 0.08,
+    min_hold_sec: float = 1.5,
+    max_segments: int = 40,
+) -> tuple[int, int, list[CameraSegment]]:
+    """Convert raw (t_sec, center_x_norm) samples into clean, watchable camera cut segments.
+
+    Enforces:
+      - horizontal deadband (ignores < deadband_norm jitter)
+      - minimum hold duration (min_hold_sec) before cutting to a new speaker/position
+      - adjacent segment merging for near-identical crop_x_px
+      - hard cap on total segments (<= max_segments) for compact FFmpeg expressions
+    """
+    crop_h = _even(frame_height)
+    crop_w = min(_even(frame_width), _even(int(round(crop_h * TARGET_WIDTH / float(TARGET_HEIGHT)))))
+    crop_w = max(2, crop_w)
+
+    if not samples:
+        cx = 0.5
+        return crop_w, crop_h, [
+            CameraSegment(
+                t_start=0.0,
+                t_end=round(clip_duration_sec, 3),
+                center_x=cx,
+                crop_x_px=_center_x_to_crop_x(cx, frame_width, crop_w),
+            )
+        ]
+
+    # Step 1: Deadband + minimum hold state machine
+    cur_cx = samples[0][1]
+    seg_start = 0.0
+    raw_segments: list[CameraSegment] = []
+
+    for t_sec, target_cx in samples[1:]:
+        if abs(target_cx - cur_cx) < deadband_norm:
+            continue
+        if (t_sec - seg_start) < min_hold_sec:
+            continue
+        raw_segments.append(
+            CameraSegment(
+                t_start=round(seg_start, 3),
+                t_end=round(t_sec, 3),
+                center_x=round(cur_cx, 4),
+                crop_x_px=_center_x_to_crop_x(cur_cx, frame_width, crop_w),
+            )
+        )
+        cur_cx = target_cx
+        seg_start = t_sec
+
+    raw_segments.append(
+        CameraSegment(
+            t_start=round(seg_start, 3),
+            t_end=round(max(seg_start + 0.05, clip_duration_sec), 3),
+            center_x=round(cur_cx, 4),
+            crop_x_px=_center_x_to_crop_x(cur_cx, frame_width, crop_w),
+        )
+    )
+
+    # Step 2: Merge adjacent segments with near-identical crop_x_px
+    merged: list[CameraSegment] = []
+    for seg in raw_segments:
+        if merged and abs(merged[-1].crop_x_px - seg.crop_x_px) <= 8:
+            prev = merged[-1]
+            merged[-1] = CameraSegment(
+                t_start=prev.t_start,
+                t_end=seg.t_end,
+                center_x=prev.center_x,
+                crop_x_px=prev.crop_x_px,
+            )
+        else:
+            merged.append(seg)
+
+    # Step 3: Cap total segments <= max_segments by absorbing shortest segments into neighbors
+    while len(merged) > max_segments:
+        idx = min(range(len(merged)), key=lambda i: merged[i].t_end - merged[i].t_start)
+        if idx == 0:
+            nxt = merged[1]
+            merged[1] = CameraSegment(
+                t_start=merged[0].t_start,
+                t_end=nxt.t_end,
+                center_x=nxt.center_x,
+                crop_x_px=nxt.crop_x_px,
+            )
+            merged.pop(0)
+        else:
+            prev = merged[idx - 1]
+            merged[idx - 1] = CameraSegment(
+                t_start=prev.t_start,
+                t_end=merged[idx].t_end,
+                center_x=prev.center_x,
+                crop_x_px=prev.crop_x_px,
+            )
+            merged.pop(idx)
+
+    return crop_w, crop_h, merged
+
+
+def build_piecewise_crop_x_expr(segments: list[CameraSegment] | tuple[CameraSegment, ...]) -> str:
+    """Build a comma-escaped FFmpeg piecewise if(lt(t\\,T)\\,X\\,...) expression for crop x."""
+    if not segments:
+        return "0"
+    if len(segments) == 1:
+        return str(segments[0].crop_x_px)
+
+    expr = str(segments[-1].crop_x_px)
+    for seg in reversed(segments[:-1]):
+        expr = f"if(lt(t\\,{seg.t_end:.3f})\\,{seg.crop_x_px}\\,{expr})"
+    return expr
+
+
+def _load_face_cascades(cv2: Any) -> tuple[list[Any], Any | None]:
+    """Load bundled frontal (default + alt2) and profile Haar cascades if present."""
+    cascade_dir = Path(cv2.data.haarcascades)
+    cascade_cls = getattr(cv2, "CascadeClassifier", None)
+    if cascade_cls is None:
+        return [], None
+
+    frontals: list[Any] = []
+    for name in ("haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml"):
+        p = cascade_dir / name
+        if p.exists():
+            clf = cascade_cls(str(p))
+            if not clf.empty():
+                frontals.append(clf)
+
+    profile = None
+    prof_path = cascade_dir / "haarcascade_profileface.xml"
+    if prof_path.exists():
+        p_clf = cascade_cls(str(prof_path))
+        if not p_clf.empty():
+            profile = p_clf
+
+    return frontals, profile
+
+
+def _detect_multi_angle_faces(
+    cv2: Any,
+    gray: Any,
+    frontals: list[Any],
+    profile: Any | None,
+) -> list[tuple[int, int, int, int]]:
+    """Run frontal + right-profile + flipped left-profile cascades and deduplicate via NMS."""
+    h_img, w_img = gray.shape[:2]
+    raw_boxes: list[tuple[int, int, int, int]] = []
+
+    for clf in frontals:
+        dets = clf.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(24, 24))
+        for x, y, w, h in dets:
+            raw_boxes.append((int(x), int(y), int(w), int(h)))
+
+    if profile is not None:
+        dets_r = profile.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(24, 24))
+        for x, y, w, h in dets_r:
+            raw_boxes.append((int(x), int(y), int(w), int(h)))
+
+        flipped = cv2.flip(gray, 1)
+        dets_l = profile.detectMultiScale(flipped, scaleFactor=1.1, minNeighbors=4, minSize=(24, 24))
+        for x, y, w, h in dets_l:
+            orig_x = max(0, w_img - int(x) - int(w))
+            raw_boxes.append((orig_x, int(y), int(w), int(h)))
+
+    return _nms_face_boxes(raw_boxes, iou_thresh=0.35)
+
+
+def analyze_dynamic_speaker_timeline(
     video_path: Path,
     *,
     start_sec: float,
     end_sec: float,
-    sample_interval_sec: float = 0.5,
-    max_samples: int = 24,
+    sample_fps: float = 3.0,
+    downscale_width: int = 480,
+    deadband_norm: float = 0.08,
+    min_hold_sec: float = 1.5,
+    hold_lost_sec: float = 2.0,
+    max_segments: int = 40,
 ) -> SmartFramingPlan:
-    """Sample frames every ~0.5s across [start_sec, end_sec] using lightweight CPU Haar face detection.
+    """Sample clip at ~3 FPS, track multi-angle faces + lower-face speaking motion + motion fallback.
 
-    Gracefully falls back to 'fallback_center' if OpenCV or the cascade file is unavailable.
+    Returns a SmartFramingPlan with layout='dynamic_track' and stabilized CameraSegments,
+    or 'zero_face_blur_letterbox' when neither faces nor meaningful motion appear,
+    or 'fallback_center' if OpenCV/cascades are unavailable.
     """
     try:
         import cv2
     except ImportError:
         return SmartFramingPlan(layout="fallback_center")
 
-    cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-    if not cascade_path.exists():
-        return SmartFramingPlan(layout="fallback_center")
-
-    detector = cv2.CascadeClassifier(str(cascade_path))
-    if detector.empty():
+    frontals, profile = _load_face_cascades(cv2)
+    if not frontals and profile is None:
         return SmartFramingPlan(layout="fallback_center")
 
     cap = cv2.VideoCapture(str(video_path))
@@ -240,114 +509,219 @@ def analyze_clip_smart_framing(
         return SmartFramingPlan(layout="fallback_center")
 
     clip_dur = max(0.5, end_sec - start_sec)
-    raw_steps = max(1, int(clip_dur / max(0.2, sample_interval_sec)))
-    num_samples = min(max_samples, raw_steps)
-    sample_times = [
-        start_sec + (i + 0.5) * (clip_dur / num_samples)
-        for i in range(num_samples)
-    ]
+    step_sec = 1.0 / max(1.0, sample_fps)
+    num_samples = max(1, int(round(clip_dur * sample_fps)))
+    # Bound extreme clip lengths while maintaining ~3 FPS on 25-55s shorts
+    num_samples = min(num_samples, 240)
+    sample_rel_times = [min(clip_dur, i * (clip_dur / num_samples)) for i in range(num_samples)]
 
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+
+    prev_gray = None
+    prev_tracks: list[tuple[int, float, float]] = []  # (track_id, cx_norm, ema_motion)
+    next_track_id = 1
+    active_track_id: int | None = None
+
+    last_valid_cx: float | None = None
+    last_valid_t: float = -999.0
+    first_detected_idx: int | None = None
+    any_face_frames = 0
+    two_face_frames = 0
+    any_motion_frames = 0
     two_face_lefts: list[float] = []
     two_face_rights: list[float] = []
-    single_centers: list[float] = []
+    timeline_samples: list[tuple[float, float]] = []
     valid_frames = 0
 
     try:
-        for ts in sample_times:
-            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+        for rel_t in sample_rel_times:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (start_sec + rel_t) * 1000.0)
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue
             valid_frames += 1
 
-            h, w = frame.shape[:2]
-            if w <= 0 or h <= 0:
-                continue
+            fh, fw = frame.shape[:2]
+            if fw > 0 and fh > 0:
+                src_w, src_h = fw, fh
 
-            # Downscale to 640px wide for fast CPU detection on Intel i7-7600U
-            scale = min(1.0, 640.0 / float(w))
-            if scale < 1.0:
-                small = cv2.resize(frame, (int(w * scale), int(h * scale)))
-            else:
-                small = frame
+            scale = min(1.0, float(downscale_width) / float(fw))
+            small = cv2.resize(frame, (int(fw * scale), int(fh * scale))) if scale < 1.0 else frame
             sw = float(small.shape[1])
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            faces = detector.detectMultiScale(
-                gray,
-                scaleFactor=1.1,
-                minNeighbors=4,
-                minSize=(28, 28),
-            )
-            if len(faces) == 0:
-                continue
 
-            # Sort detected faces by area (largest first) and compute normalized center X
-            ranked = sorted(faces, key=lambda b: int(b[2]) * int(b[3]), reverse=True)
-            # Check if we have two well-separated faces (left & right speakers)
-            found_pair = False
-            if len(ranked) >= 2:
-                f0 = ranked[0]
-                cx0 = (float(f0[0]) + float(f0[2]) / 2.0) / sw
-                for f1 in ranked[1:]:
-                    cx1 = (float(f1[0]) + float(f1[2]) / 2.0) / sw
-                    if abs(cx0 - cx1) >= 0.20:
-                        left_x, right_x = sorted((cx0, cx1))
-                        two_face_lefts.append(left_x)
-                        two_face_rights.append(right_x)
-                        found_pair = True
-                        break
-            if not found_pair:
-                f0 = ranked[0]
-                cx0 = (float(f0[0]) + float(f0[2]) / 2.0) / sw
-                single_centers.append(cx0)
+            boxes = _detect_multi_angle_faces(cv2, gray, frontals, profile)
+
+            target_cx: float | None = None
+            motion_cx: float | None = None
+            if boxes:
+                any_face_frames += 1
+                # Nearest-centroid matching to previous frame's face tracks
+                new_tracks: list[tuple[int, float, float]] = []
+                used_prev: set[int] = set()
+                for box in boxes:
+                    cx_norm = (float(box[0]) + float(box[2]) / 2.0) / sw
+                    motion_e = (
+                        score_lower_face_motion(prev_gray, gray, box)
+                        if prev_gray is not None
+                        else 0.0
+                    )
+                    best_idx = -1
+                    best_dist = 0.18
+                    for pi, (tid, pcx, _pema) in enumerate(prev_tracks):
+                        if pi in used_prev:
+                            continue
+                        d = abs(cx_norm - pcx)
+                        if d < best_dist:
+                            best_dist = d
+                            best_idx = pi
+                    if best_idx >= 0:
+                        used_prev.add(best_idx)
+                        tid, _pcx, pema = prev_tracks[best_idx]
+                        ema = 0.55 * motion_e + 0.45 * pema
+                    else:
+                        tid = next_track_id
+                        next_track_id += 1
+                        ema = motion_e
+                    new_tracks.append((tid, cx_norm, ema))
+
+                prev_tracks = new_tracks
+
+                if len(new_tracks) >= 2:
+                    cxs = sorted(t[1] for t in new_tracks)
+                    if cxs[-1] - cxs[0] >= 0.20:
+                        two_face_frames += 1
+                        two_face_lefts.append(cxs[0])
+                        two_face_rights.append(cxs[-1])
+
+                    # Active-speaker selection via lower-40% mouth/jaw motion energy
+                    best_track = max(new_tracks, key=lambda t: t[2])
+                    cur_active = next((t for t in new_tracks if t[0] == active_track_id), None)
+                    # Require meaningful margin over current speaker to avoid tie flicker
+                    if cur_active is not None and best_track[2] <= cur_active[2] * 1.15 + 0.5:
+                        chosen = cur_active
+                    else:
+                        chosen = best_track
+                    active_track_id = chosen[0]
+                    target_cx = chosen[1]
+                else:
+                    active_track_id = new_tracks[0][0]
+                    target_cx = new_tracks[0][1]
+
+                last_valid_cx = target_cx
+                last_valid_t = rel_t
+                if first_detected_idx is None:
+                    first_detected_idx = len(timeline_samples)
+            else:
+                prev_tracks = []
+                # Movement fallback when no face is detected
+                motion_cx = (
+                    detect_motion_centroid_x(prev_gray, gray)
+                    if prev_gray is not None
+                    else None
+                )
+                if motion_cx is not None:
+                    any_motion_frames += 1
+                    target_cx = motion_cx
+                    last_valid_cx = target_cx
+                    last_valid_t = rel_t
+                    if first_detected_idx is None:
+                        first_detected_idx = len(timeline_samples)
+                elif last_valid_cx is not None and (rel_t - last_valid_t) <= hold_lost_sec:
+                    target_cx = last_valid_cx
+                else:
+                    target_cx = 0.50
+
+            timeline_samples.append((rel_t, target_cx))
+            prev_gray = gray
     finally:
         cap.release()
 
     if valid_frames == 0:
         return SmartFramingPlan(layout="fallback_center")
 
-    two_ratio = len(two_face_lefts) / float(valid_frames)
-    any_ratio = (len(two_face_lefts) + len(single_centers)) / float(valid_frames)
+    two_ratio = two_face_frames / float(valid_frames)
+    single_ratio = max(0.0, (any_face_frames - two_face_frames) / float(valid_frames))
 
-    if two_ratio >= 0.25 and two_face_lefts and two_face_rights:
-        med_left = max(0.15, min(0.45, float(statistics.median(two_face_lefts))))
-        med_right = max(0.55, min(0.85, float(statistics.median(two_face_rights))))
+    # Zero faces AND zero meaningful motion across clip -> blurred 16:9 letterbox
+    if any_face_frames == 0 and any_motion_frames == 0:
         return SmartFramingPlan(
-            layout="two_person_split",
-            left_center_x=round(med_left, 4),
-            right_center_x=round(med_right, 4),
+            layout="zero_face_blur_letterbox",
             sampled_frames=valid_frames,
-            two_face_ratio=round(two_ratio, 3),
-            single_face_ratio=round(len(single_centers) / float(valid_frames), 3),
+            frame_width=src_w,
+            frame_height=src_h,
         )
 
-    if any_ratio >= 0.25:
-        all_cx = single_centers + two_face_lefts
-        med_cx = max(0.0, min(1.0, float(statistics.median(all_cx))))
-        return SmartFramingPlan(
-            layout="single_face_center",
-            single_center_x=round(med_cx, 4),
-            sampled_frames=valid_frames,
-            two_face_ratio=round(two_ratio, 3),
-            single_face_ratio=round(len(single_centers) / float(valid_frames), 3),
-        )
+    # Backfill leading samples (e.g. frame 0 before prev_gray existed) with first real detection
+    if first_detected_idx is not None and first_detected_idx > 0:
+        first_cx = timeline_samples[first_detected_idx][1]
+        for i in range(first_detected_idx):
+            timeline_samples[i] = (timeline_samples[i][0], first_cx)
+
+    crop_w, crop_h, segments = stabilize_camera_timeline(
+        timeline_samples,
+        clip_duration_sec=clip_dur,
+        frame_width=src_w,
+        frame_height=src_h,
+        deadband_norm=deadband_norm,
+        min_hold_sec=min_hold_sec,
+        max_segments=max_segments,
+    )
+
+    med_left = max(0.15, min(0.45, float(statistics.median(two_face_lefts)))) if two_face_lefts else 0.25
+    med_right = max(0.55, min(0.85, float(statistics.median(two_face_rights)))) if two_face_rights else 0.75
 
     return SmartFramingPlan(
-        layout="zero_face_blur_letterbox",
+        layout="dynamic_track",
+        left_center_x=round(med_left, 4),
+        right_center_x=round(med_right, 4),
+        single_center_x=segments[0].center_x if segments else 0.50,
         sampled_frames=valid_frames,
         two_face_ratio=round(two_ratio, 3),
-        single_face_ratio=round(len(single_centers) / float(valid_frames), 3),
+        single_face_ratio=round(single_ratio, 3),
+        frame_width=src_w,
+        frame_height=src_h,
+        crop_width=crop_w,
+        crop_height=crop_h,
+        segments=tuple(segments),
+    )
+
+
+def analyze_clip_smart_framing(
+    video_path: Path,
+    *,
+    start_sec: float,
+    end_sec: float,
+    sample_interval_sec: float = 0.33,
+    max_samples: int = 240,
+) -> SmartFramingPlan:
+    """Analyze clip framing using dynamic multi-angle face + active-speaker + motion tracking."""
+    del max_samples
+    sample_fps = max(1.0, 1.0 / max(0.1, sample_interval_sec))
+    return analyze_dynamic_speaker_timeline(
+        video_path,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        sample_fps=sample_fps,
     )
 
 
 def build_podcast_smart_filtergraph(plan: SmartFramingPlan) -> str:
     """Build the 1080x1920 [v_framed] FFmpeg filter chain for a SmartFramingPlan."""
+    if plan.layout == "dynamic_track" and plan.segments:
+        x_expr = build_piecewise_crop_x_expr(plan.segments)
+        return (
+            f"[0:v]setpts=PTS-STARTPTS,"
+            f"crop=w={plan.crop_width}:h={plan.crop_height}:x='{x_expr}':y=0,"
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=lanczos,"
+            f"setsar=1,fps=30,format=yuv420p[v_framed]"
+        )
+
     if plan.layout == "two_person_split":
         half_h = TARGET_HEIGHT // 2  # 960 (even for yuv420p)
         lx = plan.left_center_x
         rx = plan.right_center_x
-        # Crop each speaker around their smoothed horizontal center into 1080x960,
-        # stack top/bottom, and draw a crisp 2px horizontal divider at y=959.
         return (
             f"[0:v]setpts=PTS-STARTPTS,split=2[v_lraw][v_rraw];"
             f"[v_lraw]crop=w='iw*0.50':h='ih':"
@@ -426,6 +800,15 @@ class FFmpegRenderer(Renderer):
                 f"crop={TARGET_WIDTH}:{bot_h},setsar=1[v_bot];"
                 f"[v_top][v_bot]vstack=inputs=2,fps=30,format=yuv420p[v_framed]"
             )
+
+        if campaign.framing_mode == FramingMode.PODCAST_SPLIT:
+            detected = self._get_smart_framing_plan(job)
+            split_plan = SmartFramingPlan(
+                layout="two_person_split",
+                left_center_x=detected.left_center_x,
+                right_center_x=detected.right_center_x,
+            )
+            return build_podcast_smart_filtergraph(split_plan)
 
         if campaign.framing_mode == FramingMode.PODCAST_SMART:
             plan = self._get_smart_framing_plan(job)
