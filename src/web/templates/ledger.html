@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block title %}Ledger — Brain Content Control Room{% endblock %}
+{% block content %}
+
+<div class="section-head" style="margin-top:0;">
+  <h1>Publication Ledger (SQLite WAL)</h1>
+  <span class="mono" style="font-size:11px;color:var(--text-muted);">{{ publications|length }} entries</span>
+</div>
+
+<div class="table-wrap" style="margin-bottom:18px;">
+  <table>
+    <thead>
+      <tr>
+        <th>Time (UTC)</th>
+        <th>Run / Video</th>
+        <th>Platform</th>
+        <th>Mode</th>
+        <th>Status</th>
+        <th>Post ID</th>
+        <th>Scheduled</th>
+        <th>Error</th>
+      </tr>
+    </thead>
+    <tbody class="mono">
+      {% if not publications %}
+      <tr><td colspan="8" style="color:var(--text-muted);">No publication records yet.</td></tr>
+      {% else %}
+      {% for p in publications %}
+      <tr>
+        <td>{{ p.created_at[:19] }}</td>
+        <td><a href="/runs/{{ p.run_id }}">{{ p.run_id }}</a> / {{ p.video_id }}</td>
+        <td>{{ p.platform }}</td>
+        <td>{{ 'DRY-RUN' if p.dry_run else 'LIVE' }}</td>
+        <td>
+          <span class="badge {{ 'badge-pass' if p.status in ['scheduled','published','inbox_uploaded'] else ('badge-fail' if p.status in ['failed','rejected_qa','rejected_disclosure'] else 'badge-warn') }}">
+            {{ p.status }}
+          </span>
+        </td>
+        <td>{{ p.platform_post_id or '-' }}</td>
+        <td>{{ p.scheduled_at or '-' }}</td>
+        <td style="max-width:260px;white-space:normal;">{{ p.error or '-' }}</td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+<div class="section-head">
+  <h2>Run Revenue Ledger</h2>
+  <span class="mono" style="font-size:11px;color:var(--text-muted);">{{ financials|length }} runs recorded</span>
+</div>
+
+<div class="table-wrap" style="margin-bottom:18px;">
+  <table>
+    <thead>
+      <tr>
+        <th>Run ID</th>
+        <th>Revenue</th>
+        <th>Currency</th>
+        <th>Updated (UTC)</th>
+        <th>Notes</th>
+      </tr>
+    </thead>
+    <tbody class="mono">
+      {% if not financials %}
+      <tr><td colspan="5" style="color:var(--text-muted);">No revenue entries recorded yet.</td></tr>
+      {% else %}
+      {% for f in financials %}
+      <tr>
+        <td><a href="/runs/{{ f.run_id }}">{{ f.run_id }}</a></td>
+        <td>{{ "%.2f"|format(f.revenue_amount) }}</td>
+        <td>{{ f.revenue_currency }}</td>
+        <td>{{ f.updated_at[:19] }}</td>
+        <td>{{ f.notes or '-' }}</td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+<div class="section-head">
+  <h2>Human Video Review Feedback Dataset</h2>
+  <span class="mono" style="font-size:11px;color:var(--text-muted);">{{ reviews|length }} reviews</span>
+</div>
+
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Updated (UTC)</th>
+        <th>Run / Video</th>
+        <th>Decision</th>
+        <th>Rejection Reason</th>
+      </tr>
+    </thead>
+    <tbody class="mono">
+      {% if not reviews %}
+      <tr><td colspan="4" style="color:var(--text-muted);">No human reviews recorded yet.</td></tr>
+      {% else %}
+      {% for r in reviews %}
+      <tr>
+        <td>{{ r.updated_at[:19] }}</td>
+        <td><a href="/runs/{{ r.run_id }}">{{ r.run_id }}</a> / {{ r.video_id }}</td>
+        <td>
+          <span class="badge {{ 'badge-pass' if r.decision == 'approved' else 'badge-fail' }}">{{ r.decision }}</span>
+        </td>
+        <td>{{ r.rejection_reason or '-' }}</td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+{% endblock %}

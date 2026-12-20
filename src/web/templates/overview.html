@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+{% block title %}Runs — Brain Content Control Room{% endblock %}
+{% block content %}
+
+<section class="kpi-strip" aria-label="Operational Metrics">
+  <div class="kpi-cell">
+    <div class="kpi-label">Total Runs</div>
+    <div class="kpi-value">{{ stats.total_runs }}</div>
+    <div class="kpi-sub">Engines A / B / C</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">Rendered Videos</div>
+    <div class="kpi-value">{{ stats.total_videos }}</div>
+    <div class="kpi-sub">1080x1920 H.264</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">QA Pass Rate</div>
+    <div class="kpi-value">{{ "%.1f"|format(stats.qa_rate) }}%</div>
+    <div class="kpi-sub">{{ stats.total_qa_passed }}/{{ stats.total_videos }} passed</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">Human Approval</div>
+    <div class="kpi-value">{{ "%.1f"|format(stats.approval_rate) }}%</div>
+    <div class="kpi-sub">{{ stats.total_approved }}/{{ stats.total_reviewed }} reviewed</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">LLM + TTS Spend</div>
+    <div class="kpi-value">${{ "%.4f"|format(stats.total_spend_usd) }}</div>
+    <div class="kpi-sub">Measured USD</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">Pub Ledger</div>
+    <div class="kpi-value">{{ stats.live_pub_count }} live</div>
+    <div class="kpi-sub">{{ stats.recent_pub_count }} recent entries</div>
+  </div>
+</section>
+
+<div class="section-head">
+  <h1>Production Runs &amp; 6 Commercial Validation Gates</h1>
+  <span class="mono" style="font-size:11px;color:var(--text-muted);">Newest first</span>
+</div>
+
+{% if not runs %}
+<div class="run-row">
+  <p class="mono" style="margin:0;color:var(--text-muted);">No runs found under output/*/manifest.json yet.</p>
+</div>
+{% else %}
+<div class="run-list">
+  {% for item in runs %}
+  {% set m = item.manifest %}
+  {% set g = m.commercial_validation_gates %}
+  {% set fin = item.financials %}
+  <article class="run-row">
+    <div class="run-row-top">
+      <div class="run-title">
+        <span class="badge badge-engine">{{ item.engine_badge }}</span>
+        <a href="/runs/{{ item.dir_name }}" class="mono">{{ m.run_id }}</a>
+        <span class="badge">{{ m.variant_strategy.label }}</span>
+        {% if m.variant_strategy.total_qa_passed == m.variant_strategy.total_expected_videos and m.variant_strategy.total_expected_videos > 0 %}
+        <span class="badge badge-pass">QA {{ m.variant_strategy.total_qa_passed }}/{{ m.variant_strategy.total_expected_videos }}</span>
+        {% else %}
+        <span class="badge badge-warn">QA {{ m.variant_strategy.total_qa_passed }}/{{ m.variant_strategy.total_expected_videos }}</span>
+        {% endif %}
+      </div>
+      <a class="btn btn-accent btn-sm" href="/runs/{{ item.dir_name }}">Review Videos ({{ m.videos|length }})</a>
+    </div>
+
+    <div class="run-meta">
+      <span>campaign={{ m.campaign.get('campaign_name', 'n/a') }}</span>
+      <span>platform={{ m.campaign.get('platform', 'n/a') }}</span>
+      <span>approved={{ item.approved_count }} rejected={{ item.rejected_count }} pending={{ item.pending_count }}</span>
+      <span>cost=${{ "%.5f"|format(m.cost_ledger.total_cost_usd) }}</span>
+      <span>render={{ "%.1f"|format(m.cost_ledger.total_render_duration_sec) }}s</span>
+      <span>created={{ m.created_at[:19] }}Z</span>
+    </div>
+
+    <form class="js-gates-form" data-run-id="{{ item.dir_name }}">
+      <div class="gates-bar">
+        <div class="gate-item {{ 'is-on' if g.finished else '' }}">
+          <span>1. finished</span>
+          <span>{{ 'ON' if g.finished else 'OFF' }}</span>
+        </div>
+        <div class="gate-item {{ 'is-on' if g.published else '' }}">
+          <span>2. published</span>
+          <span>{{ 'ON' if g.published else 'OFF' }}</span>
+        </div>
+        <div class="gate-item js-gate-cell {{ 'is-on' if g.accepted else '' }}">
+          <label><input type="checkbox" name="accepted" {{ 'checked' if g.accepted else '' }}> 3. accepted</label>
+        </div>
+        <div class="gate-item js-gate-cell {{ 'is-on' if g.paid else '' }}">
+          <label><input type="checkbox" name="paid" {{ 'checked' if g.paid else '' }}> 4. paid</label>
+        </div>
+        <div class="gate-item js-gate-cell {{ 'is-on' if g.profitable_batch else '' }}">
+          <label><input type="checkbox" name="profitable_batch" {{ 'checked' if g.profitable_batch else '' }}> 5. profitable</label>
+        </div>
+        <div class="gate-item js-gate-cell {{ 'is-on' if g.repeated_profitable else '' }}">
+          <label><input type="checkbox" name="repeated_profitable" {{ 'checked' if g.repeated_profitable else '' }}> 6. repeated</label>
+        </div>
+      </div>
+
+      <div class="gate-controls">
+        <label class="kpi-label" style="margin:0;">Revenue</label>
+        <input type="number" name="revenue_amount" step="0.01" min="0" placeholder="0.00" style="width:110px;"
+               value="{{ '%.2f'|format(fin.revenue_amount) if fin else '' }}">
+        <select name="revenue_currency" aria-label="Currency">
+          <option value="EUR" {{ 'selected' if fin and fin.revenue_currency == 'EUR' else '' }}>EUR</option>
+          <option value="USD" {{ 'selected' if not fin or fin.revenue_currency == 'USD' else '' }}>USD</option>
+        </select>
+        <input type="text" name="notes" placeholder="Invoice / payout note" style="flex:1;min-width:140px;"
+               value="{{ fin.notes if fin else '' }}">
+        <button class="btn btn-sm" type="submit">Save Gates &amp; Revenue</button>
+      </div>
+      <div class="status-msg js-status" style="margin-top:8px;"></div>
+    </form>
+  </article>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if recent_pubs %}
+<div class="section-head">
+  <h2>Recent Publication Ledger</h2>
+  <a href="/ledger" class="mono" style="font-size:11px;color:var(--accent);">View full ledger &rarr;</a>
+</div>
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Time (UTC)</th>
+        <th>Run / Video</th>
+        <th>Platform</th>
+        <th>Mode</th>
+        <th>Status</th>
+        <th>Post ID</th>
+      </tr>
+    </thead>
+    <tbody class="mono">
+      {% for p in recent_pubs %}
+      <tr>
+        <td>{{ p.created_at[:19] }}</td>
+        <td>{{ p.run_id }} / {{ p.video_id }}</td>
+        <td>{{ p.platform }}</td>
+        <td>{{ 'DRY-RUN' if p.dry_run else 'LIVE' }}</td>
+        <td>{{ p.status }}</td>
+        <td>{{ p.platform_post_id or '-' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% endblock %}

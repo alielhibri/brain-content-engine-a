@@ -81,6 +81,24 @@ class ContentLedger:
                     content_sha256 TEXT NOT NULL UNIQUE,
                     raw_metadata_json TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS video_reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    updated_at TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    video_id TEXT NOT NULL,
+                    decision TEXT NOT NULL CHECK(decision IN ('approved', 'rejected')),
+                    rejection_reason TEXT NOT NULL DEFAULT '',
+                    UNIQUE(run_id, video_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS run_financials (
+                    run_id TEXT PRIMARY KEY,
+                    updated_at TEXT NOT NULL,
+                    revenue_amount REAL NOT NULL DEFAULT 0.0,
+                    revenue_currency TEXT NOT NULL DEFAULT 'USD' CHECK(revenue_currency IN ('USD', 'EUR')),
+                    notes TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
 
@@ -235,6 +253,132 @@ class ContentLedger:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
+    def upsert_video_review(
+        self,
+        *,
+        run_id: str,
+        video_id: str,
+        decision: str,
+        rejection_reason: str = "",
+    ) -> dict[str, Any]:
+        """Persist human Approve/Reject decision and optional rejection reason for a video."""
+        norm_decision = decision.strip().lower()
+        if norm_decision not in {"approved", "rejected"}:
+            raise ValueError(f"Review decision must be 'approved' or 'rejected', got '{decision}'")
+        clean_reason = rejection_reason.strip()[:300] if norm_decision == "rejected" else ""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO video_reviews (updated_at, run_id, video_id, decision, rejection_reason)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, video_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    decision = excluded.decision,
+                    rejection_reason = excluded.rejection_reason
+                """,
+                (now_iso, run_id, video_id, norm_decision, clean_reason),
+            )
+            row = conn.execute(
+                "SELECT * FROM video_reviews WHERE run_id = ? AND video_id = ?",
+                (run_id, video_id),
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+    def get_video_review(self, *, run_id: str, video_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM video_reviews WHERE run_id = ? AND video_id = ?",
+                (run_id, video_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_video_reviews(self, *, run_id: str | None = None) -> list[dict[str, Any]]:
+        if run_id is not None:
+            sql = "SELECT * FROM video_reviews WHERE run_id = ? ORDER BY video_id ASC"
+            params: list[Any] = [run_id]
+        else:
+            sql = "SELECT * FROM video_reviews ORDER BY updated_at DESC"
+            params = []
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_run_financials(
+        self,
+        *,
+        run_id: str,
+        revenue_amount: float,
+        revenue_currency: str = "USD",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Record actual received EUR/USD revenue for a run in SQLite."""
+        currency = revenue_currency.strip().upper()
+        if currency not in {"USD", "EUR"}:
+            raise ValueError(f"Currency must be 'USD' or 'EUR', got '{revenue_currency}'")
+        amount = round(float(revenue_amount), 2)
+        if amount < 0.0:
+            raise ValueError("revenue_amount must be >= 0")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO run_financials (run_id, updated_at, revenue_amount, revenue_currency, notes)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    revenue_amount = excluded.revenue_amount,
+                    revenue_currency = excluded.revenue_currency,
+                    notes = excluded.notes
+                """,
+                (run_id, now_iso, amount, currency, notes.strip()[:500]),
+            )
+            row = conn.execute(
+                "SELECT * FROM run_financials WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+    def get_run_financials(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM run_financials WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_run_financials(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM run_financials ORDER BY updated_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+
+MANUAL_COMMERCIAL_GATES: set[str] = {
+    "accepted",
+    "paid",
+    "profitable_batch",
+    "repeated_profitable",
+}
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    payload = json.dumps(data, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
 
 def update_manifest_published_gate(manifest_path: Path, published: bool = True) -> None:
     """Update commercial_validation_gates.published in manifest.json atomically and durably."""
@@ -245,20 +389,24 @@ def update_manifest_published_gate(manifest_path: Path, published: bool = True) 
     if not isinstance(gates, dict):
         raise ValueError(f"Manifest commercial_validation_gates must be an object: {manifest_path}")
     gates["published"] = bool(published)
-    payload = json.dumps(raw, indent=2) + "\n"
+    _atomic_write_json(manifest_path, raw)
 
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{manifest_path.name}.",
-        suffix=".tmp",
-        dir=str(manifest_path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, manifest_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+
+def update_manifest_manual_gates(
+    manifest_path: Path,
+    updates: dict[str, bool],
+) -> dict[str, bool]:
+    """Atomically update allowed manual commercial validation gates in manifest.json."""
+    unknown = set(updates.keys()) - MANUAL_COMMERCIAL_GATES
+    if unknown:
+        raise ValueError(f"Cannot manually update non-manual gate(s): {sorted(unknown)}")
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Manifest JSON root must be an object: {manifest_path}")
+    gates = raw.setdefault("commercial_validation_gates", {})
+    if not isinstance(gates, dict):
+        raise ValueError(f"Manifest commercial_validation_gates must be an object: {manifest_path}")
+    for k, v in updates.items():
+        gates[k] = bool(v)
+    _atomic_write_json(manifest_path, raw)
+    return {k: bool(v) for k, v in gates.items()}

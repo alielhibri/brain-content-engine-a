@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Brain Content Control Room{% endblock %}</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark"></span>
+      <span>BRAIN // OPS</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/" class="{{ 'active' if active_nav == 'overview' else '' }}">Runs</a>
+      <a href="/research" class="{{ 'active' if active_nav == 'research' else '' }}">Research</a>
+      <a href="/ledger" class="{{ 'active' if active_nav == 'ledger' else '' }}">Ledger</a>
+      {% if token_required and active_nav != 'login' %}
+      <form method="post" action="/logout" style="display:inline;margin:0;">
+        <button class="btn btn-sm" type="submit">Lock</button>
+      </form>
+      {% endif %}
+    </nav>
+  </header>
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

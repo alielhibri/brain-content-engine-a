@@ -5,6 +5,7 @@ Full commercial short-form production & publishing suite engineered for low-core
 - **Engine A:** Paid Commercial Auto-Clipper & `N x M` Variant Generator (`run`)
 - **Goal 2:** Official API Scheduled Posting Adapters (`publish`) & YouTube Shorts Outlier Research Engine (`research`)
 - **Goal 3:** Commercial-Safe TTS Layer (`src/tts/`), **Engine B** Faceless Script-to-Short Factory (`generate-short`), and **Engine C** Zero-Cost 2D Python Physics Challenge Generator (`generate-physics`)
+- **Goal 4:** Lightweight Tailscale Web Review Gallery, Approval Queue & Cost/Gate Dashboard (`serve`, FastAPI + Uvicorn + server-rendered HTML/CSS/vanilla JS, zero Node.js required)
 
 ## Architecture
 
@@ -29,7 +30,7 @@ src/
 │   └── physics_2d.py             # Engine C: Zero-cost headless pymunk+pygame 2D physics ($0 AI tokens)
 ├── publish/
 │   ├── base.py                   # Pluggable Publisher ABC, SHA-256 helper, redact_secrets, local secret loader
-│   ├── ledger.py                 # SQLite WAL ledger (data/content.db) + atomic manifest published gate updater
+│   ├── ledger.py                 # SQLite WAL ledger (data/content.db): publications, reviews, revenue & gate updater
 │   ├── youtube.py                # Official YouTube Data API v3 chunked resumable upload + publishAt scheduling
 │   ├── meta.py                   # Official Meta Graph API Instagram Reels (+ Trial Reels handoff) & FB Reels
 │   ├── tiktok.py                 # Official TikTok Content Posting API v2 (direct + inbox modes)
@@ -37,8 +38,12 @@ src/
 ├── research/
 │   ├── youtube_outliers.py       # Official YouTube Data API v3 Shorts outlier tracker + persisted daily quota cap
 │   └── reel_inbox.py             # Reel Inbox JSON/Markdown importer (UNTRUSTED_EXTERNAL_DATA sanitizer)
+├── web/
+│   ├── app.py                    # FastAPI control room, BRAIN_UI_TOKEN auth, path guards, HTTP Range 206 streaming
+│   ├── templates/                # Editorial charcoal/ink Jinja2 views (overview, run_detail, research, ledger, login)
+│   └── static/                   # Mobile-first (390x844) CSS & vanilla JS (styles.css, app.js)
 ├── ingest.py / ideate.py / subtitles.py / qa.py / manifest.py / pipeline.py
-└── cli.py                        # CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research>
+└── cli.py                        # CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research|serve>
 
 templates/                        # Engine B swappable niche templates
 ├── tech_ai.json                  # Dark UI callout cards, comparison bullets, affiliate disclosure
@@ -185,16 +190,40 @@ python -m src.cli research import-reels \
 
 ---
 
+## Goal 4 — Tailscale Web Review Gallery & Control Room (`serve`)
+
+Lightweight, mobile-first (`390x844` + desktop) FastAPI + Uvicorn control room for reviewing 9:16 renders from your phone over Tailscale, recording Approve/Reject feedback in SQLite (`data/content.db`), updating manual commercial gates (`accepted`, `paid`, `profitable_batch`, `repeated_profitable`) + EUR/USD revenue, and triggering Dry-Run or human-approved Live Scheduling.
+
+```bash
+# 1. Localhost only (default safe bind)
+python -m src.cli serve \
+  --output-dir output \
+  --db-path data/content.db \
+  --host 127.0.0.1 \
+  --port 8787
+
+# 2. Private Tailscale access on brain-server (open http://100.73.120.42:8787 on phone/laptop)
+export BRAIN_UI_TOKEN="replace-with-long-random-token"
+python -m src.cli serve \
+  --output-dir output \
+  --db-path data/content.db \
+  --host 100.73.120.42 \
+  --port 8787
+```
+
+- **Security:** Defaults to `127.0.0.1` (warns if binding `0.0.0.0`), optional constant-time `BRAIN_UI_TOKEN` cookie/Bearer auth, strict path-traversal rejection on `/runs/{run_id}` and `/runs/{run_id}/media/{filename}`, HTTP `Range` (`206 Partial Content`) scrubbing for mobile Safari/Chrome, strict Jinja2 autoescaping on untrusted Reel Inbox text, and live publish blocked unless QA passed + human approved + explicit confirmation checkbox.
+
+---
+
 ## Verified Test Results & Measured Render Times
 
 Executed with `python3 -m pytest -v` on Ubuntu 24.04 (CPU-only `libx264 -preset veryfast`, `nice -n 19`, `local_cpu_slots=1`):
 
-- **Full Test Suite:** **`65 passed in 398.30s (0:06:38)`** (100% pass, zero regressions across all 54 existing tests + 11 new Goal 3 tests)
+- **Full Test Suite:** **`79 passed in 410.64s (0:06:50)`** (100% pass, zero warnings, zero regressions across all 75 existing tests + 4 new Goal 4 tests)
   - Engine A core + audit hardening + 120s synthetic `2x3` end-to-end render: **27 passed**
   - Goal 2 official publishing adapters + audit hardening + outlier research & Reel Inbox sanitization: **27 passed**
-  - Goal 3 commercial-safe TTS layer (Piper, GCP header auth & `redact_secrets`, Mock): **3 passed**
-  - Goal 3 Engine B (Writer+Critic retry/cost accumulation, all 3 templates, `2x5`/`5x2`/`10x1`, real 1080x1920 `1x2` render passing QA + publish dry-run): **6 passed**
-  - Goal 3 Engine C (`shrinking_ring_escape` + `marble_survival_race` rendering real 1080x1920 H.264/AAC videos passing QA, \$0 AI tokens, animated frames verified, publish dry-run): **2 passed**
+  - Goal 3 commercial-safe TTS layer + Engine B + Engine C + Goal 3 audit hardening: **21 passed**
+  - Goal 4 Tailscale Web Review Gallery (`BRAIN_UI_TOKEN` auth, path-traversal blocking, XSS escaping, HTTP `Range` 206 streaming on real `.mp4`, SQLite human reviews + rejection reasons, manual commercial gates + EUR/USD revenue, QA + human-approval + dry-run publish enforcement): **4 passed** (plus live server probe against a real Engine C render verifying `200`/`206` on all routes and static assets)
 
 ### Measured End-to-End CPU Render Times (1080x1920 30fps H.264/AAC)
 

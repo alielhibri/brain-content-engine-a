@@ -275,6 +275,16 @@ def build_parser() -> argparse.ArgumentParser:
     gen_p.add_argument("--no-nice", action="store_true", help="Disable nice -n 19 wrapper on FFmpeg")
     gen_p.add_argument("--run-id", default=None, help="Optional explicit run ID")
 
+    # ---- Subcommand 6: serve (Goal 4 Tailscale Web Review Gallery) ----
+    srv_p = sub.add_parser(
+        "serve",
+        help="Start the lightweight Tailscale web review gallery, approval queue, and cost/gate dashboard",
+    )
+    srv_p.add_argument("--output-dir", default="output", help="Directory containing run manifests and videos (default: output)")
+    srv_p.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite WAL database path (default: data/content.db)")
+    srv_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; pass Tailscale IP for remote phone review)")
+    srv_p.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+
     return parser
 
 
@@ -285,6 +295,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             return _run_command(args)
+
+        if args.command == "serve":
+            import uvicorn
+            from src.web.app import create_app
+
+            if args.host in {"0.0.0.0", "::"}:
+                print(
+                    "WARNING: Binding to 0.0.0.0 exposes the review UI on all interfaces. "
+                    "Prefer binding to 127.0.0.1 or your specific Tailscale IP (e.g. --host 100.73.120.42) "
+                    "and set BRAIN_UI_TOKEN.",
+                    file=sys.stderr,
+                )
+            app = create_app(output_dir=Path(args.output_dir), db_path=Path(args.db_path))
+            uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+            return 0
 
         if args.command == "generate-short":
             template = load_niche_template(

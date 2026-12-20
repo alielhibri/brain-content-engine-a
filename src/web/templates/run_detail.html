@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+{% block title %}{{ manifest.run_id }} — Review Gallery{% endblock %}
+{% block content %}
+
+<div class="section-head" style="margin-top:0;">
+  <div>
+    <a href="/" class="mono" style="font-size:11px;color:var(--text-muted);">&larr; All Runs</a>
+    <h1 class="mono" style="margin-top:4px;">{{ manifest.run_id }}</h1>
+  </div>
+  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+    <span class="badge badge-engine">{{ engine_badge }}</span>
+    <span class="badge">{{ manifest.variant_strategy.label }}</span>
+    <span class="badge mono">${{ "%.5f"|format(manifest.cost_ledger.total_cost_usd) }} total</span>
+    <span class="badge mono">{{ "%.1f"|format(manifest.cost_ledger.avg_render_duration_sec) }}s/vid</span>
+  </div>
+</div>
+
+<div class="video-grid">
+  {% for item in videos %}
+  {% set v = item.video %}
+  {% set rev = item.review %}
+  <article class="video-card" data-run-id="{{ run_dir_name }}" data-video-id="{{ v.video_id }}">
+    <div class="video-card-head">
+      <div>
+        <strong class="mono">{{ v.video_id }}</strong>
+        <span class="badge">{{ v.hook_style }}</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <span class="badge {{ 'badge-pass' if v.qa.passed else 'badge-fail' }}">
+          {{ 'QA PASS' if v.qa.passed else 'QA FAIL' }}
+        </span>
+        <span class="badge js-review-badge {{ 'badge-pass' if rev and rev.decision == 'approved' else ('badge-fail' if rev and rev.decision == 'rejected' else 'badge-warn') }}">
+          {{ rev.decision|upper if rev else 'PENDING' }}
+        </span>
+      </div>
+    </div>
+
+    <div class="video-stage">
+      {% if item.media_url %}
+      <video controls playsinline preload="metadata" src="{{ item.media_url }}"></video>
+      {% else %}
+      <div class="mono" style="padding:36px 16px;color:var(--text-muted);">Video file unavailable on disk</div>
+      {% endif %}
+    </div>
+
+    <div class="video-body">
+      <div class="hook-banner-box">
+        <div class="kpi-label" style="margin-bottom:2px;">3s Hook Banner ({{ v.opening_sfx }} / {{ v.visual_variation }})</div>
+        <div>{{ v.hook_banner_text }}</div>
+      </div>
+
+      <div>
+        <div style="font-weight:700;margin-bottom:3px;">{{ v.title }}</div>
+        <div style="font-size:12px;color:var(--text-muted);">{{ v.caption }}</div>
+        <div class="mono" style="font-size:11px;color:var(--accent);margin-top:4px;">{{ v.hashtags|join(' ') }}</div>
+      </div>
+
+      <div class="run-meta" style="margin:0;">
+        <span>dur={{ "%.1f"|format(v.duration_sec) }}s</span>
+        <span>render={{ "%.2f"|format(v.render_duration_sec) }}s</span>
+        <span>size={{ (v.file_size_bytes // 1024) }}KB</span>
+        <span>enc={{ v.encoder_used }}</span>
+        <span>cost/vid=${{ "%.5f"|format(manifest.cost_ledger.cost_per_video_usd) }}</span>
+      </div>
+
+      <div class="qa-chips">
+        {% for cname, cdet in v.qa.checks.items() %}
+        <span class="badge {{ 'badge-pass' if cdet.passed else 'badge-fail' }}" title="{{ cdet.message }}">
+          {{ cname }}
+        </span>
+        {% endfor %}
+      </div>
+
+      <!-- Human Review Controls -->
+      <div class="review-actions">
+        <button type="button" class="btn btn-approve js-review-btn {{ 'active' if rev and rev.decision == 'approved' else '' }}" data-decision="approved">
+          Approve
+        </button>
+        <button type="button" class="btn btn-reject js-review-btn {{ 'active' if rev and rev.decision == 'rejected' else '' }}" data-decision="rejected">
+          Reject
+        </button>
+      </div>
+
+      <div class="reason-chips">
+        <button type="button" class="chip-btn js-reason-chip" data-reason="weak hook">weak hook</button>
+        <button type="button" class="chip-btn js-reason-chip" data-reason="bad crop">bad crop</button>
+        <button type="button" class="chip-btn js-reason-chip" data-reason="caption overlap">caption overlap</button>
+        <button type="button" class="chip-btn js-reason-chip" data-reason="audio issue">audio issue</button>
+      </div>
+      <input type="text" name="rejection_reason" placeholder="Optional rejection reason (persisted to SQLite)"
+             value="{{ rev.rejection_reason if rev else '' }}">
+      <div class="status-msg js-review-status"></div>
+
+      <!-- One-Click Dry-Run & Approved Scheduling -->
+      <details class="publish-drawer">
+        <summary>Schedule / Publish Controls</summary>
+        <form class="publish-form js-publish-form" data-run-id="{{ run_dir_name }}" data-video-id="{{ v.video_id }}">
+          <div class="publish-row">
+            <select name="platform" aria-label="Platform">
+              <option value="youtube">YouTube Shorts</option>
+              <option value="instagram">Instagram Reels</option>
+              <option value="facebook">Facebook Reels</option>
+              <option value="tiktok">TikTok</option>
+            </select>
+            <select name="post_mode" aria-label="TikTok Post Mode">
+              <option value="inbox">TikTok: Inbox</option>
+              <option value="direct">TikTok: Direct</option>
+            </select>
+          </div>
+          <input type="text" name="schedule_at" placeholder="ISO-8601 UTC (e.g. 2026-12-25T15:00:00Z)">
+          <div style="display:flex;gap:14px;flex-wrap:wrap;font-family:var(--mono);font-size:11px;">
+            <label><input type="checkbox" name="trial_reel"> IG Trial Reel</label>
+            <label><input type="checkbox" name="confirm_live"> Confirm Live Publish (requires QA + Human Approval)</label>
+          </div>
+          <div class="publish-row">
+            <button type="submit" class="btn btn-sm" data-mode="dry_run">Dry-Run Check</button>
+            <button type="submit" class="btn btn-accent btn-sm" data-mode="live">Live Schedule</button>
+          </div>
+          <div class="status-msg js-pub-status"></div>
+        </form>
+      </details>
+
+      {% if item.publications %}
+      <div class="mono" style="font-size:11px;color:var(--text-muted);border-top:1px solid var(--border);padding-top:6px;">
+        {% for pub in item.publications %}
+        <div>{{ pub.created_at[:19] }} | {{ pub.platform }} | {{ 'DRY' if pub.dry_run else 'LIVE' }} | {{ pub.status }}{% if pub.platform_post_id %} ({{ pub.platform_post_id }}){% endif %}</div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+  </article>
+  {% endfor %}
+</div>
+
+{% endblock %}

@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Research — Brain Content Control Room{% endblock %}
+{% block content %}
+
+<div class="section-head" style="margin-top:0;">
+  <h1>YouTube Shorts Outlier Reports</h1>
+  <span class="mono" style="font-size:11px;color:var(--text-muted);">output/research/outliers_*.json</span>
+</div>
+
+{% if not outlier_reports %}
+<div class="run-row">
+  <p class="mono" style="margin:0;color:var(--text-muted);">No outlier reports found yet. Run <code>python -m src.cli research outliers --config ...</code>.</p>
+</div>
+{% else %}
+{% for rep in outlier_reports %}
+{% set d = rep.data %}
+<div class="run-row" style="margin-bottom:12px;">
+  <div class="run-row-top">
+    <div class="run-title">
+      <span class="badge badge-engine">{{ d.niche_name }}</span>
+      <span class="mono">{{ rep.filename }}</span>
+    </div>
+    <span class="mono" style="font-size:11px;color:var(--text-muted);">
+      quota={{ d.quota.units_used }}/{{ d.quota.daily_quota_cap }} | {{ d.generated_at[:19] }}Z
+    </span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Score</th>
+          <th>Channel</th>
+          <th>Views</th>
+          <th>Age (h)</th>
+          <th>Title &amp; Flag Reason</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for o in d.outliers[:15] %}
+        <tr>
+          <td class="mono">{{ o.rank }}</td>
+          <td class="mono"><span class="badge badge-pass">{{ "%.2f"|format(o.outlier_score) }}x</span></td>
+          <td>{{ o.channel_title }}</td>
+          <td class="mono">{{ "{:,}".format(o.view_count) }}</td>
+          <td class="mono">{{ "%.1f"|format(o.age_hours) }}</td>
+          <td>
+            <div style="font-weight:600;">{{ o.title }}</div>
+            <div class="mono" style="font-size:11px;color:var(--text-muted);">{{ o.why_flagged }}</div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endfor %}
+{% endif %}
+
+<div class="section-head">
+  <h2>Sanitized Reel Inbox References</h2>
+  <span class="badge badge-warn">UNTRUSTED_EXTERNAL_DATA (ESCAPED)</span>
+</div>
+
+{% if not reel_refs %}
+<div class="run-row">
+  <p class="mono" style="margin:0;color:var(--text-muted);">No Reel Inbox references imported yet.</p>
+</div>
+{% else %}
+<div class="run-list">
+  {% for ref in reel_refs %}
+  <article class="run-row">
+    <div class="run-row-top">
+      <div class="run-title">
+        <span class="badge badge-warn">{{ ref.trust_label }}</span>
+        <span>{{ ref.untrusted_title or '(untitled)' }}</span>
+        {% if ref.creator_handle %}<span class="mono" style="color:var(--text-muted);">{{ ref.creator_handle }}</span>{% endif %}
+      </div>
+      <span class="mono" style="font-size:11px;color:var(--text-muted);">{{ ref.imported_at[:19] }}Z</span>
+    </div>
+    {% if ref.untrusted_caption %}
+    <div class="untrusted-box" style="margin-bottom:6px;">{{ ref.untrusted_caption }}</div>
+    {% endif %}
+    {% if ref.untrusted_transcript %}
+    <div class="untrusted-box">{{ ref.untrusted_transcript }}</div>
+    {% endif %}
+    {% if ref.tags %}
+    <div class="mono" style="font-size:11px;color:var(--accent);margin-top:6px;">{{ ref.tags|join(' ') }}</div>
+    {% endif %}
+  </article>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% endblock %}

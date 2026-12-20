@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Unlock — Brain Control Room{% endblock %}
+{% block content %}
+<div class="login-box">
+  <div class="section-head" style="margin-top:0;">
+    <h1>Tailscale Access Token</h1>
+  </div>
+  {% if error %}
+  <div class="status-msg show badge-fail" style="margin-bottom:12px;">{{ error }}</div>
+  {% endif %}
+  <form method="post" action="/login" style="display:flex;flex-direction:column;gap:10px;">
+    <label class="kpi-label" for="token">BRAIN_UI_TOKEN</label>
+    <input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
+    <button class="btn btn-accent" type="submit">Unlock Control Room</button>
+  </form>
+</div>
+{% endblock %}
