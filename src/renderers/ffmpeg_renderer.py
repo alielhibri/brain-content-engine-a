@@ -187,20 +187,237 @@ def _watermark_overlay_expr(wm: WatermarkConfig) -> str:
     return f"x=W-w-{m}:y=H-h-{m}"
 
 
+from dataclasses import dataclass
+import statistics
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class SmartFramingPlan:
+    """Result of lightweight CPU face-aware analysis for podcast_smart mode."""
+
+    layout: Literal[
+        "two_person_split",
+        "single_face_center",
+        "zero_face_blur_letterbox",
+        "fallback_center",
+    ]
+    left_center_x: float = 0.25
+    right_center_x: float = 0.75
+    single_center_x: float = 0.50
+    sampled_frames: int = 0
+    two_face_ratio: float = 0.0
+    single_face_ratio: float = 0.0
+
+
+def analyze_clip_smart_framing(
+    video_path: Path,
+    *,
+    start_sec: float,
+    end_sec: float,
+    sample_interval_sec: float = 0.5,
+    max_samples: int = 24,
+) -> SmartFramingPlan:
+    """Sample frames every ~0.5s across [start_sec, end_sec] using lightweight CPU Haar face detection.
+
+    Gracefully falls back to 'fallback_center' if OpenCV or the cascade file is unavailable.
+    """
+    try:
+        import cv2
+    except ImportError:
+        return SmartFramingPlan(layout="fallback_center")
+
+    cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    if not cascade_path.exists():
+        return SmartFramingPlan(layout="fallback_center")
+
+    detector = cv2.CascadeClassifier(str(cascade_path))
+    if detector.empty():
+        return SmartFramingPlan(layout="fallback_center")
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return SmartFramingPlan(layout="fallback_center")
+
+    clip_dur = max(0.5, end_sec - start_sec)
+    raw_steps = max(1, int(clip_dur / max(0.2, sample_interval_sec)))
+    num_samples = min(max_samples, raw_steps)
+    sample_times = [
+        start_sec + (i + 0.5) * (clip_dur / num_samples)
+        for i in range(num_samples)
+    ]
+
+    two_face_lefts: list[float] = []
+    two_face_rights: list[float] = []
+    single_centers: list[float] = []
+    valid_frames = 0
+
+    try:
+        for ts in sample_times:
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            valid_frames += 1
+
+            h, w = frame.shape[:2]
+            if w <= 0 or h <= 0:
+                continue
+
+            # Downscale to 640px wide for fast CPU detection on Intel i7-7600U
+            scale = min(1.0, 640.0 / float(w))
+            if scale < 1.0:
+                small = cv2.resize(frame, (int(w * scale), int(h * scale)))
+            else:
+                small = frame
+            sw = float(small.shape[1])
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            faces = detector.detectMultiScale(
+                gray,
+                scaleFactor=1.1,
+                minNeighbors=4,
+                minSize=(28, 28),
+            )
+            if len(faces) == 0:
+                continue
+
+            # Sort detected faces by area (largest first) and compute normalized center X
+            ranked = sorted(faces, key=lambda b: int(b[2]) * int(b[3]), reverse=True)
+            # Check if we have two well-separated faces (left & right speakers)
+            found_pair = False
+            if len(ranked) >= 2:
+                f0 = ranked[0]
+                cx0 = (float(f0[0]) + float(f0[2]) / 2.0) / sw
+                for f1 in ranked[1:]:
+                    cx1 = (float(f1[0]) + float(f1[2]) / 2.0) / sw
+                    if abs(cx0 - cx1) >= 0.20:
+                        left_x, right_x = sorted((cx0, cx1))
+                        two_face_lefts.append(left_x)
+                        two_face_rights.append(right_x)
+                        found_pair = True
+                        break
+            if not found_pair:
+                f0 = ranked[0]
+                cx0 = (float(f0[0]) + float(f0[2]) / 2.0) / sw
+                single_centers.append(cx0)
+    finally:
+        cap.release()
+
+    if valid_frames == 0:
+        return SmartFramingPlan(layout="fallback_center")
+
+    two_ratio = len(two_face_lefts) / float(valid_frames)
+    any_ratio = (len(two_face_lefts) + len(single_centers)) / float(valid_frames)
+
+    if two_ratio >= 0.25 and two_face_lefts and two_face_rights:
+        med_left = max(0.15, min(0.45, float(statistics.median(two_face_lefts))))
+        med_right = max(0.55, min(0.85, float(statistics.median(two_face_rights))))
+        return SmartFramingPlan(
+            layout="two_person_split",
+            left_center_x=round(med_left, 4),
+            right_center_x=round(med_right, 4),
+            sampled_frames=valid_frames,
+            two_face_ratio=round(two_ratio, 3),
+            single_face_ratio=round(len(single_centers) / float(valid_frames), 3),
+        )
+
+    if any_ratio >= 0.25:
+        all_cx = single_centers + two_face_lefts
+        med_cx = max(0.0, min(1.0, float(statistics.median(all_cx))))
+        return SmartFramingPlan(
+            layout="single_face_center",
+            single_center_x=round(med_cx, 4),
+            sampled_frames=valid_frames,
+            two_face_ratio=round(two_ratio, 3),
+            single_face_ratio=round(len(single_centers) / float(valid_frames), 3),
+        )
+
+    return SmartFramingPlan(
+        layout="zero_face_blur_letterbox",
+        sampled_frames=valid_frames,
+        two_face_ratio=round(two_ratio, 3),
+        single_face_ratio=round(len(single_centers) / float(valid_frames), 3),
+    )
+
+
+def build_podcast_smart_filtergraph(plan: SmartFramingPlan) -> str:
+    """Build the 1080x1920 [v_framed] FFmpeg filter chain for a SmartFramingPlan."""
+    if plan.layout == "two_person_split":
+        half_h = TARGET_HEIGHT // 2  # 960 (even for yuv420p)
+        lx = plan.left_center_x
+        rx = plan.right_center_x
+        # Crop each speaker around their smoothed horizontal center into 1080x960,
+        # stack top/bottom, and draw a crisp 2px horizontal divider at y=959.
+        return (
+            f"[0:v]setpts=PTS-STARTPTS,split=2[v_lraw][v_rraw];"
+            f"[v_lraw]crop=w='iw*0.50':h='ih':"
+            f"x='min(max(0,iw*{lx:.4f}-iw*0.25),iw-iw*0.50)':y=0,"
+            f"scale={TARGET_WIDTH}:{half_h}:force_original_aspect_ratio=increase,"
+            f"crop={TARGET_WIDTH}:{half_h},setsar=1[v_top];"
+            f"[v_rraw]crop=w='iw*0.50':h='ih':"
+            f"x='min(max(0,iw*{rx:.4f}-iw*0.25),iw-iw*0.50)':y=0,"
+            f"scale={TARGET_WIDTH}:{half_h}:force_original_aspect_ratio=increase,"
+            f"crop={TARGET_WIDTH}:{half_h},setsar=1[v_bot];"
+            f"[v_top][v_bot]vstack=inputs=2,"
+            f"drawbox=x=0:y={half_h - 1}:w={TARGET_WIDTH}:h=2:color=0xd8dde6@0.95:t=fill,"
+            f"fps=30,format=yuv420p[v_framed]"
+        )
+
+    if plan.layout == "single_face_center":
+        cx = plan.single_center_x
+        return (
+            f"[0:v]setpts=PTS-STARTPTS,"
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}:"
+            f"'min(max(0,iw*{cx:.4f}-{TARGET_WIDTH // 2}),iw-{TARGET_WIDTH})':"
+            f"'(ih-{TARGET_HEIGHT})/2',"
+            f"setsar=1,fps=30,format=yuv420p[v_framed]"
+        )
+
+    if plan.layout == "zero_face_blur_letterbox":
+        return (
+            f"[0:v]setpts=PTS-STARTPTS,split=2[v_bg_raw][v_fg_raw];"
+            f"[v_bg_raw]scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},gblur=sigma=24,eq=brightness=-0.08[v_bg];"
+            f"[v_fg_raw]scale={TARGET_WIDTH}:-2:force_original_aspect_ratio=decrease[v_fg];"
+            f"[v_bg][v_fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p[v_framed]"
+        )
+
+    # fallback_center
+    return (
+        f"[0:v]setpts=PTS-STARTPTS,"
+        f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+        f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1,fps=30,format=yuv420p[v_framed]"
+    )
+
+
 class FFmpegRenderer(Renderer):
     """FFmpeg + Pillow + .ASS renderer tuned for low-core Ubuntu servers."""
 
     renderer_name = "ffmpeg_pillow_ass"
 
+    def __init__(self) -> None:
+        self._smart_cache: dict[tuple[str, float, float], SmartFramingPlan] = {}
+
+    def _get_smart_framing_plan(self, job: RenderJob) -> SmartFramingPlan:
+        key = (str(job.source_video.resolve()), job.clip.start_sec, job.clip.end_sec)
+        if key not in self._smart_cache:
+            self._smart_cache[key] = analyze_clip_smart_framing(
+                job.source_video,
+                start_sec=job.clip.start_sec,
+                end_sec=job.clip.end_sec,
+            )
+        return self._smart_cache[key]
+
     def _build_base_framing_chain(self, job: RenderJob) -> str:
-        """Build filtergraph converting [0:v] into a 1080x1920 [v_framed] stream."""
+        """Build filtergraph converting [0:v] into a 1080x1920 [v_framed] stream with exact PTS=0."""
         campaign = job.campaign
         if campaign.framing_mode == FramingMode.STREAMER_SPLIT:
             top_h = _even(int(TARGET_HEIGHT * campaign.streamer_top_ratio))
             bot_h = TARGET_HEIGHT - top_h
             box = campaign.facecam_box
             return (
-                f"[0:v]split=2[v_cam_raw][v_game_raw];"
+                f"[0:v]setpts=PTS-STARTPTS,split=2[v_cam_raw][v_game_raw];"
                 f"[v_cam_raw]crop=w='iw*{box.width:.4f}':h='ih*{box.height:.4f}':"
                 f"x='iw*{box.x:.4f}':y='ih*{box.y:.4f}',"
                 f"scale={TARGET_WIDTH}:{top_h}:force_original_aspect_ratio=increase,"
@@ -210,9 +427,14 @@ class FFmpegRenderer(Renderer):
                 f"[v_top][v_bot]vstack=inputs=2,fps=30,format=yuv420p[v_framed]"
             )
 
+        if campaign.framing_mode == FramingMode.PODCAST_SMART:
+            plan = self._get_smart_framing_plan(job)
+            return build_podcast_smart_filtergraph(plan)
+
         # Default: podcast_center
         return (
-            f"[0:v]scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"[0:v]setpts=PTS-STARTPTS,"
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},setsar=1,fps=30,format=yuv420p[v_framed]"
         )
 
@@ -328,7 +550,7 @@ class FFmpegRenderer(Renderer):
 
         # Audio chain: speech + optional opening SFX + optional ducked BGM
         if _has_audio_stream(job.source_video):
-            filters.append("[0:a]aresample=48000,aformat=channel_layouts=stereo[a_speech]")
+            filters.append("[0:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo[a_speech]")
         else:
             filters.append(
                 f"anullsrc=r=48000:cl=stereo,atrim=duration={clip_dur:.3f},asetpts=PTS-STARTPTS[a_speech]"

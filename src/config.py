@@ -20,6 +20,7 @@ class Platform(str, Enum):
 class FramingMode(str, Enum):
     STREAMER_SPLIT = "streamer_split"
     PODCAST_CENTER = "podcast_center"
+    PODCAST_SMART = "podcast_smart"
 
 
 class FacecamBox(BaseModel):
@@ -94,6 +95,16 @@ class CampaignConfig(BaseModel):
     required_disclosures: list[str] = Field(default_factory=list)
     sfx_dir: str = Field(default="assets/sfx")
     hook_duration_sec: float = Field(default=3.0, ge=1.5, le=5.0)
+    realign_clip_captions: bool = Field(
+        default=True,
+        description="Run fast per-clip faster-whisper word alignment when source captions came from VTT/SRT",
+    )
+    caption_offset_ms: int = Field(
+        default=0,
+        ge=-5000,
+        le=5000,
+        description="Optional signed millisecond offset applied to .ass caption timestamps (clamped >= 0s)",
+    )
     resources: ResourceConfig = Field(default_factory=ResourceConfig)
 
     @model_validator(mode="after")

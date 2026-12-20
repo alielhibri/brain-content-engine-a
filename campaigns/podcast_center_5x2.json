@@ -3,7 +3,7 @@
   "platform": "instagram_reels",
   "min_clip_duration_sec": 25.0,
   "max_clip_duration_sec": 55.0,
-  "framing_mode": "podcast_center",
+  "framing_mode": "podcast_smart",
   "num_clips": 5,
   "variants_per_clip": 2,
   "required_hashtags": [

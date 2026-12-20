@@ -90,18 +90,24 @@ def build_ass_subtitles(
     font_name: str = "DejaVu Sans",
     font_size: int = 74,
     max_words_per_chunk: int = 3,
+    caption_offset_ms: int = 0,
 ) -> str:
     """Build complete .ass subtitle text shifted to clip-relative time [0, clip_duration]."""
     margins = PLATFORM_SAFE_MARGINS.get(platform, PLATFORM_SAFE_MARGINS[Platform.GENERIC_VERTICAL])
     clip_duration = max(0.1, clip_end_sec - clip_start_sec)
+    offset_sec = caption_offset_ms / 1000.0
 
-    # Filter & shift words into clip-local coordinates
+    # Filter & shift words into clip-local coordinates with optional signed offset (clamped >= 0.0s)
     local_words: list[WordTimestamp] = []
     for w in words:
         if w.end <= clip_start_sec or w.start >= clip_end_sec:
             continue
-        rel_start = max(0.0, w.start - clip_start_sec)
-        rel_end = min(clip_duration, w.end - clip_start_sec)
+        shifted_start = (w.start - clip_start_sec) + offset_sec
+        shifted_end = (w.end - clip_start_sec) + offset_sec
+        if shifted_end <= 0.0 or shifted_start >= clip_duration:
+            continue
+        rel_start = max(0.0, shifted_start)
+        rel_end = min(clip_duration, shifted_end)
         if rel_end <= rel_start:
             rel_end = min(clip_duration, rel_start + 0.05)
         clean_word = _escape_ass_text(w.word)
@@ -169,6 +175,7 @@ def write_ass_subtitles(
     font_name: str = "DejaVu Sans",
     font_size: int = 74,
     max_words_per_chunk: int = 3,
+    caption_offset_ms: int = 0,
 ) -> Path:
     """Generate and write a word-pop .ass subtitle file."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +187,7 @@ def write_ass_subtitles(
         font_name=font_name,
         font_size=font_size,
         max_words_per_chunk=max_words_per_chunk,
+        caption_offset_ms=caption_offset_ms,
     )
     output_path.write_text(ass_content, encoding="utf-8")
     return output_path

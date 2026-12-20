@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from src.config import CampaignConfig
 from src.ideate import generate_ideation_plan
-from src.ingest import ingest_media
+from src.ingest import ingest_media, realign_clip_words_with_whisper
 from src.manifest import build_run_manifest, write_manifest
 from src.models import QAResult, RenderedVideoRecord, RunManifest
 from src.providers.base import LLMProvider
@@ -66,15 +66,32 @@ def run_pipeline(
     )
 
     # Step 3A: Generate .ass subtitles & prepare RenderJobs
+    should_realign = (
+        campaign.realign_clip_captions
+        and not dry_run
+        and provider.provider_name != "mock"
+        and ingested.transcript.source in {"sidecar_subtitles", "embedded_subtitles", "yt_dlp_subtitles"}
+    )
     jobs: list[RenderJob] = []
     for clip in ideation.plan.clips:
         clip_sub_path = subtitles_dir / f"clip{clip.clip_index:02d}.ass"
+        clip_words = ingested.transcript.words
+        if should_realign:
+            realigned = realign_clip_words_with_whisper(
+                ingested.video_path,
+                clip_start_sec=clip.start_sec,
+                clip_end_sec=clip.end_sec,
+                resources=campaign.resources,
+            )
+            if realigned:
+                clip_words = realigned
         write_ass_subtitles(
             clip_sub_path,
-            ingested.transcript.words,
+            clip_words,
             clip_start_sec=clip.start_sec,
             clip_end_sec=clip.end_sec,
             platform=campaign.platform,
+            caption_offset_ms=campaign.caption_offset_ms,
         )
         for variant in clip.variants:
             video_id = f"clip{clip.clip_index:02d}_v{variant.variant_index:02d}"
