@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
+import math
 import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator
 
 from src.models import RunManifest
 from src.publish.base import PublishPlatform, Publisher, redact_secrets
@@ -27,34 +31,99 @@ from src.publish.ledger import (
 from src.publish.service import publish_from_manifest
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
-_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_RANGE_RE = re.compile(r"^bytes=(\d{0,20})-(\d{0,20})$", re.IGNORECASE)
 _COOKIE_NAME = "brain_ui_token"
+_CSRF_HEADER_NAME = "x-csrf-token"
 _WEB_DIR = Path(__file__).resolve().parent
+_CSP_HEADER = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "media-src 'self'; img-src 'self' data:; object-src 'none'; "
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
+
+
+def _derive_token(secret: str, domain: bytes) -> str:
+    return hmac.new(secret.encode("utf-8"), domain, hashlib.sha256).hexdigest()
+
+
+def _safe_digest_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 class ReviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     decision: Literal["approved", "rejected"]
     rejection_reason: str = Field(default="", max_length=300)
 
+    @field_validator("rejection_reason")
+    @classmethod
+    def _no_nul_reason(cls, v: str) -> str:
+        if "\x00" in v:
+            raise ValueError("rejection_reason must not contain null bytes")
+        return v
+
 
 class GatesAndRevenuePayload(BaseModel):
-    accepted: bool | None = None
-    paid: bool | None = None
-    profitable_batch: bool | None = None
-    repeated_profitable: bool | None = None
-    revenue_amount: float | None = Field(default=None, ge=0.0)
+    model_config = ConfigDict(extra="forbid")
+
+    accepted: StrictBool | None = None
+    paid: StrictBool | None = None
+    profitable_batch: StrictBool | None = None
+    repeated_profitable: StrictBool | None = None
+    revenue_amount: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     revenue_currency: Literal["USD", "EUR"] = "USD"
     notes: str = Field(default="", max_length=500)
 
+    @field_validator("revenue_amount", mode="before")
+    @classmethod
+    def _reject_bool_or_nonfinite_revenue(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            raise ValueError("revenue_amount must be a finite number, not a boolean")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError("revenue_amount must be a finite number >= 0")
+        return v
+
+    @field_validator("notes")
+    @classmethod
+    def _no_nul_notes(cls, v: str) -> str:
+        if "\x00" in v:
+            raise ValueError("notes must not contain null bytes")
+        return v
+
 
 class PublishActionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     platform: PublishPlatform
-    schedule_at: str | None = None
-    trial_reel: bool = False
+    schedule_at: str | None = Field(default=None, max_length=64)
+    trial_reel: StrictBool = False
     post_mode: Literal["direct", "inbox"] = "direct"
-    media_base_url: str | None = None
-    approve: bool = False
-    confirm_live: bool = False
+    media_base_url: str | None = Field(default=None, max_length=512)
+    approve: StrictBool = False
+    confirm_live: StrictBool = False
+
+    @field_validator("schedule_at")
+    @classmethod
+    def _no_nul_schedule(cls, v: str | None) -> str | None:
+        if v is not None and "\x00" in v:
+            raise ValueError("schedule_at must not contain null bytes")
+        return v
+
+    @field_validator("media_base_url")
+    @classmethod
+    def _validate_media_base_url(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
+        cleaned = v.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("media_base_url contains invalid control characters")
+        parsed = urlsplit(cleaned)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError("media_base_url must be a valid https:// URL")
+        return cleaned
 
 
 def _validate_safe_segment(value: str, label: str) -> str:
@@ -75,6 +144,22 @@ def _resolve_within(root: Path, *parts: str) -> Path:
     return candidate
 
 
+def _reject_symlink_chain(root: Path, *parts: str) -> Path:
+    """Verify no path component under root is a symlink and return the resolved path."""
+    root_resolved = root.resolve()
+    cur = root_resolved
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise HTTPException(status_code=403, detail="Symlink access denied")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Path traversal denied") from None
+    return resolved
+
+
 def _classify_engine(renderer_name: str) -> str:
     lower = (renderer_name or "").lower()
     if "engine_c" in lower or "physics" in lower:
@@ -87,11 +172,16 @@ def _classify_engine(renderer_name: str) -> str:
 def _discover_runs(output_dir: Path) -> list[dict[str, Any]]:
     if not output_dir.exists():
         return []
+    out_resolved = output_dir.resolve()
     runs: list[dict[str, Any]] = []
     for manifest_path in output_dir.glob("*/manifest.json"):
         try:
+            if manifest_path.is_symlink() or manifest_path.parent.is_symlink():
+                continue
             resolved = manifest_path.resolve()
-            resolved.relative_to(output_dir.resolve())
+            resolved.relative_to(out_resolved)
+            if not resolved.is_file():
+                continue
             raw = json.loads(resolved.read_text(encoding="utf-8"))
             manifest = RunManifest.model_validate(raw)
         except Exception:
@@ -111,39 +201,103 @@ def _discover_runs(output_dir: Path) -> list[dict[str, Any]]:
 
 def _load_single_run(output_dir: Path, run_id: str) -> tuple[Path, RunManifest]:
     safe_id = _validate_safe_segment(run_id, "run_id")
-    manifest_path = _resolve_within(output_dir, safe_id, "manifest.json")
+    manifest_path = _reject_symlink_chain(output_dir, safe_id, "manifest.json")
     if not manifest_path.is_file():
-        raise HTTPException(status_code=404, detail=f"Run not found: {safe_id}")
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    return manifest_path, RunManifest.model_validate(raw)
+        raise HTTPException(status_code=404, detail="Run not found")
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = RunManifest.model_validate(raw)
+    except (json.JSONDecodeError, ValidationError, OSError, UnicodeDecodeError):
+        raise HTTPException(status_code=500, detail="Run manifest is invalid or unreadable") from None
+    return manifest_path, manifest
 
 
 def _discover_outlier_reports(output_dir: Path) -> list[dict[str, Any]]:
-    research_dir = output_dir / "research"
-    if not research_dir.exists():
+    out_resolved = output_dir.resolve()
+    research_dir = out_resolved / "research"
+    if research_dir.is_symlink() or not research_dir.is_dir():
         return []
     reports: list[dict[str, Any]] = []
     for p in sorted(research_dir.glob("outliers_*.json"), reverse=True):
         try:
+            if p.is_symlink():
+                continue
             resolved = p.resolve()
-            resolved.relative_to(output_dir.resolve())
+            resolved.relative_to(out_resolved)
+            if not resolved.is_file():
+                continue
             data = json.loads(resolved.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            quota = data.get("quota")
+            outliers = data.get("outliers")
+            if not isinstance(quota, dict) or not isinstance(outliers, list):
+                continue
+            if not isinstance(data.get("generated_at"), str):
+                data["generated_at"] = ""
+            quota.setdefault("units_used", 0)
+            quota.setdefault("daily_quota_cap", 0)
+            safe_outliers = []
+            for item in outliers:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    score = float(item.get("outlier_score", 0.0))
+                    age = float(item.get("age_hours", 0.0))
+                    views = int(item.get("view_count", 0))
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(score) and math.isfinite(age)):
+                    continue
+                safe_outliers.append(
+                    {
+                        **item,
+                        "outlier_score": score,
+                        "age_hours": age,
+                        "view_count": views,
+                    }
+                )
+            data["outliers"] = safe_outliers
             reports.append({"filename": p.name, "data": data})
         except Exception:
             continue
     return reports
 
 
-def _iter_file_range(file_path: Path, start: int, end: int, chunk_size: int = 65536) -> Iterator[bytes]:
-    with file_path.open("rb") as f:
-        f.seek(start)
+def _open_regular_nofollow(file_path: Path) -> tuple[BinaryIO, int]:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(file_path), flags)
+    try:
+        st = os.fstat(fd)
+        import stat as stat_mod
+
+        if not stat_mod.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise HTTPException(status_code=403, detail="Only regular files may be streamed")
+        fh = os.fdopen(fd, "rb")
+        return fh, st.st_size
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _iter_open_file_range(fh: BinaryIO, start: int, end: int, chunk_size: int = 65536) -> Iterator[bytes]:
+    try:
+        fh.seek(start)
         remaining = end - start + 1
         while remaining > 0:
-            chunk = f.read(min(chunk_size, remaining))
+            chunk = fh.read(min(chunk_size, remaining))
             if not chunk:
                 break
             remaining -= len(chunk)
             yield chunk
+    finally:
+        fh.close()
 
 
 def create_app(
@@ -158,8 +312,10 @@ def create_app(
     out_root.mkdir(parents=True, exist_ok=True)
     ledger = ContentLedger(db_path=db_path)
 
-    resolved_token = ui_token if ui_token is not None else os.environ.get("BRAIN_UI_TOKEN", "").strip()
+    resolved_token = (ui_token if ui_token is not None else os.environ.get("BRAIN_UI_TOKEN", "")).strip()
     token_required = bool(resolved_token)
+    session_cookie_value = _derive_token(resolved_token, b"brain-ui-session-v1") if token_required else ""
+    csrf_token_value = _derive_token(resolved_token, b"brain-ui-csrf-v1") if token_required else ""
 
     app = FastAPI(
         title="Brain Content Division — Control Room",
@@ -171,28 +327,99 @@ def create_app(
     templates = Jinja2Templates(directory=str(_WEB_DIR / "templates"))
     # Strict Jinja2 autoescaping is enabled by default for .html; assert explicitly for clarity
     templates.env.autoescape = True
+    templates.env.globals["csrf_token"] = csrf_token_value
 
-    def _is_authenticated(request: Request) -> bool:
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Content-Security-Policy", _CSP_HEADER)
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Strip raw "input" values so NaN/Infinity never crash JSON serialization and secrets never echo back
+        safe_errors = []
+        for err in exc.errors():
+            safe_errors.append(
+                {
+                    "loc": [str(part) for part in err.get("loc", ())],
+                    "msg": str(err.get("msg", "Invalid input")),
+                    "type": str(err.get("type", "value_error")),
+                }
+            )
+        return JSONResponse(status_code=422, content={"detail": safe_errors})
+
+    @app.exception_handler(Exception)
+    async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "Internal server error"},
+        )
+
+    def _auth_method(request: Request) -> str | None:
+        """Return 'header', 'cookie', 'open', or None."""
         if not token_required:
-            return True
-        candidates: list[str] = []
+            return "open"
         auth_hdr = request.headers.get("authorization", "")
         if auth_hdr.lower().startswith("bearer "):
-            candidates.append(auth_hdr[7:].strip())
+            bearer = auth_hdr[7:].strip()
+            if bearer and _safe_digest_eq(bearer, resolved_token):
+                return "header"
         x_tok = request.headers.get("x-brain-token", "").strip()
-        if x_tok:
-            candidates.append(x_tok)
+        if x_tok and _safe_digest_eq(x_tok, resolved_token):
+            return "header"
         cookie_tok = (request.cookies.get(_COOKIE_NAME) or "").strip()
-        if cookie_tok:
-            candidates.append(cookie_tok)
-        return any(hmac.compare_digest(cand, resolved_token) for cand in candidates if cand)
+        if cookie_tok and _safe_digest_eq(cookie_tok, session_cookie_value):
+            return "cookie"
+        return None
 
-    def _require_auth_api(request: Request) -> None:
-        if not _is_authenticated(request):
+    def _is_authenticated(request: Request) -> bool:
+        return _auth_method(request) is not None
+
+    def _verify_same_origin(request: Request) -> None:
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-site request blocked")
+        expected_host = (request.headers.get("host") or request.url.netloc).strip().lower()
+        origin = request.headers.get("origin")
+        if origin is not None:
+            origin_clean = origin.strip()
+            if not origin_clean or origin_clean.lower() == "null":
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid request origin")
+            parsed = urlsplit(origin_clean)
+            if parsed.scheme.lower() not in {"http", "https"} or parsed.netloc.lower() != expected_host:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-origin request blocked")
+            return
+        referer = request.headers.get("referer")
+        if referer is not None:
+            referer_clean = referer.strip()
+            parsed = urlsplit(referer_clean)
+            if parsed.scheme.lower() not in {"http", "https"} or parsed.netloc.lower() != expected_host:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-origin referer blocked")
+
+    def _verify_csrf_api(request: Request, auth_kind: str) -> None:
+        _verify_same_origin(request)
+        if auth_kind == "cookie":
+            supplied = (request.headers.get(_CSRF_HEADER_NAME) or "").strip()
+            if not supplied or not _safe_digest_eq(supplied, csrf_token_value):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Missing or invalid CSRF token",
+                )
+
+    def _require_auth_api(request: Request, *, state_changing: bool = False) -> str:
+        auth_kind = _auth_method(request)
+        if auth_kind is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication required (set Authorization: Bearer <BRAIN_UI_TOKEN> or log in).",
             )
+        if state_changing:
+            _verify_csrf_api(request, auth_kind)
+        return auth_kind
 
     def _require_auth_page(request: Request) -> RedirectResponse | None:
         if not _is_authenticated(request):
@@ -207,18 +434,22 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/login", response_class=HTMLResponse)
-    def login_page(request: Request, error: str = "") -> Response:
+    def login_page(request: Request) -> Response:
         if not token_required or _is_authenticated(request):
             return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
         return templates.TemplateResponse(
             request=request,
             name="login.html",
-            context={"error": error, "token_required": token_required, "active_nav": "login"},
+            context={"error": "", "token_required": token_required, "active_nav": "login"},
         )
 
     @app.post("/login")
-    def login_submit(request: Request, token: str = Form(...)) -> Response:
-        if token_required and not hmac.compare_digest(token.strip(), resolved_token):
+    def login_submit(request: Request, token: str = Form(..., max_length=512)) -> Response:
+        _verify_same_origin(request)
+        if not token_required:
+            return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
+        cleaned_token = token.strip()
+        if not cleaned_token or not _safe_digest_eq(cleaned_token, resolved_token):
             return templates.TemplateResponse(
                 request=request,
                 name="login.html",
@@ -228,17 +459,28 @@ def create_app(
         resp = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
         resp.set_cookie(
             key=_COOKIE_NAME,
-            value=token.strip(),
+            value=session_cookie_value,
             httponly=True,
-            samesite="lax",
+            samesite="strict",
+            secure=request.url.scheme == "https",
+            path="/",
             max_age=60 * 60 * 24 * 14,
         )
         return resp
 
     @app.post("/logout")
-    def logout() -> Response:
+    def logout(request: Request, csrf_token: str = Form(default="")) -> Response:
+        _verify_same_origin(request)
+        auth_kind = _auth_method(request)
+        if auth_kind == "cookie":
+            supplied = (csrf_token or request.headers.get(_CSRF_HEADER_NAME) or "").strip()
+            if not supplied or not _safe_digest_eq(supplied, csrf_token_value):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Missing or invalid CSRF token",
+                )
         resp = RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
-        resp.delete_cookie(_COOKIE_NAME)
+        resp.delete_cookie(_COOKIE_NAME, path="/", httponly=True, samesite="strict")
         return resp
 
     # ---- Page 1: Run & Batch Overview ----
@@ -330,16 +572,31 @@ def create_app(
         financials = ledger.get_run_financials(manifest.run_id)
 
         videos_ctx: list[dict[str, Any]] = []
+        videos_dir = run_dir / "videos"
         for v in manifest.videos:
             media_filename = Path(v.output_path).name
-            media_exists = (run_dir / "videos" / media_filename).is_file() or (
-                Path(v.output_path).resolve().is_file()
-                and Path(v.output_path).resolve().is_relative_to(out_root)
-            )
+            media_exists = False
+            if (
+                not videos_dir.is_symlink()
+                and _SAFE_SEGMENT_RE.match(media_filename)
+                and ".." not in media_filename
+                and media_filename.lower().endswith(".mp4")
+            ):
+                candidate = videos_dir / media_filename
+                if not candidate.is_symlink() and candidate.is_file():
+                    try:
+                        candidate.resolve().relative_to(videos_dir.resolve())
+                        media_exists = True
+                    except ValueError:
+                        media_exists = False
             videos_ctx.append(
                 {
                     "video": v,
-                    "media_url": f"/runs/{run_dir.name}/media/{media_filename}" if media_exists else None,
+                    "media_url": (
+                        f"/runs/{quote(run_dir.name, safe='')}/media/{quote(media_filename, safe='')}"
+                        if media_exists
+                        else None
+                    ),
                     "review": reviews_map.get(v.video_id),
                     "publications": list(reversed(pubs_by_video.get(v.video_id, [])))[:4],
                 }
@@ -360,7 +617,7 @@ def create_app(
         )
 
     # ---- Secure HTTP Range (206 Partial Content) Video Streaming ----
-    @app.get("/runs/{run_id}/media/{filename}")
+    @app.api_route("/runs/{run_id}/media/{filename}", methods=["GET", "HEAD"])
     def stream_media(request: Request, run_id: str, filename: str) -> Response:
         _require_auth_api(request)
         safe_run = _validate_safe_segment(run_id, "run_id")
@@ -368,25 +625,45 @@ def create_app(
         if not safe_file.lower().endswith(".mp4"):
             raise HTTPException(status_code=403, detail="Only .mp4 media streaming is permitted")
 
-        video_path = _resolve_within(out_root, safe_run, "videos", safe_file)
+        videos_dir = _reject_symlink_chain(out_root, safe_run, "videos")
+        video_path = _reject_symlink_chain(out_root, safe_run, "videos", safe_file)
+        try:
+            video_path.relative_to(videos_dir)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Path traversal denied") from None
+        if not video_path.name.lower().endswith(".mp4"):
+            raise HTTPException(status_code=403, detail="Only .mp4 media streaming is permitted")
         if not video_path.is_file():
             raise HTTPException(status_code=404, detail="Media file not found")
 
-        file_size = video_path.stat().st_size
+        try:
+            fh, file_size = _open_regular_nofollow(video_path)
+        except OSError:
+            raise HTTPException(status_code=403, detail="Media file cannot be opened safely") from None
+
+        base_headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=600",
+            "Content-Disposition": f'inline; filename="{safe_file}"',
+            "X-Content-Type-Options": "nosniff",
+        }
         range_header = request.headers.get("range")
+        is_head = request.method == "HEAD"
 
         if range_header:
             m = _RANGE_RE.match(range_header.strip())
             if not m:
+                fh.close()
                 return Response(
                     status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
-                    headers={"Content-Range": f"bytes */{file_size}"},
+                    headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
                 )
             start_s, end_s = m.group(1), m.group(2)
             if start_s == "" and end_s == "":
+                fh.close()
                 return Response(
                     status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
-                    headers={"Content-Range": f"bytes */{file_size}"},
+                    headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
                 )
             if start_s == "":
                 suffix_len = int(end_s)
@@ -397,34 +674,41 @@ def create_app(
                 end = int(end_s) if end_s else file_size - 1
 
             if start >= file_size or end < start:
+                fh.close()
                 return Response(
                     status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
-                    headers={"Content-Range": f"bytes */{file_size}"},
+                    headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
                 )
             end = min(end, file_size - 1)
             content_len = end - start + 1
             headers = {
+                **base_headers,
                 "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Accept-Ranges": "bytes",
                 "Content-Length": str(content_len),
-                "Cache-Control": "private, max-age=600",
             }
+            if is_head:
+                fh.close()
+                return Response(
+                    status_code=status.HTTP_206_PARTIAL_CONTENT,
+                    media_type="video/mp4",
+                    headers=headers,
+                )
             return StreamingResponse(
-                _iter_file_range(video_path, start, end),
+                _iter_open_file_range(fh, start, end),
                 status_code=status.HTTP_206_PARTIAL_CONTENT,
                 media_type="video/mp4",
                 headers=headers,
             )
 
+        headers = {**base_headers, "Content-Length": str(file_size)}
+        if is_head:
+            fh.close()
+            return Response(status_code=status.HTTP_200_OK, media_type="video/mp4", headers=headers)
         return StreamingResponse(
-            _iter_file_range(video_path, 0, max(0, file_size - 1)),
+            _iter_open_file_range(fh, 0, max(0, file_size - 1)),
             status_code=status.HTTP_200_OK,
             media_type="video/mp4",
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(file_size),
-                "Cache-Control": "private, max-age=600",
-            },
+            headers=headers,
         )
 
     # ---- Page 3: Research Tab (Outliers + Sanitized Reel Inbox) ----
@@ -438,7 +722,8 @@ def create_app(
         reel_refs = ledger.list_research_references()
         for ref in reel_refs:
             try:
-                ref["tags"] = json.loads(ref.get("tags_json") or "[]")
+                parsed_tags = json.loads(ref.get("tags_json") or "[]")
+                ref["tags"] = [str(t) for t in parsed_tags] if isinstance(parsed_tags, list) else []
             except Exception:
                 ref["tags"] = []
 
@@ -484,17 +769,20 @@ def create_app(
         video_id: str,
         payload: ReviewPayload,
     ) -> JSONResponse:
-        _require_auth_api(request)
+        _require_auth_api(request, state_changing=True)
         _, manifest = _load_single_run(out_root, run_id)
         if not any(v.video_id == video_id for v in manifest.videos):
-            raise HTTPException(status_code=404, detail=f"Video '{video_id}' not found in run")
+            raise HTTPException(status_code=404, detail="Video not found in run")
 
-        record = ledger.upsert_video_review(
-            run_id=manifest.run_id,
-            video_id=video_id,
-            decision=payload.decision,
-            rejection_reason=payload.rejection_reason,
-        )
+        try:
+            record = ledger.upsert_video_review(
+                run_id=manifest.run_id,
+                video_id=video_id,
+                decision=payload.decision,
+                rejection_reason=payload.rejection_reason,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc), resolved_token)) from None
         return JSONResponse({"ok": True, "review": record})
 
     # ---- API: Update Manual Commercial Gates & Received Revenue ----
@@ -504,29 +792,31 @@ def create_app(
         run_id: str,
         payload: GatesAndRevenuePayload,
     ) -> JSONResponse:
-        _require_auth_api(request)
+        _require_auth_api(request, state_changing=True)
         manifest_path, manifest = _load_single_run(out_root, run_id)
 
         gate_updates: dict[str, bool] = {}
         for field_name in MANUAL_COMMERCIAL_GATES:
             val = getattr(payload, field_name)
             if val is not None:
-                gate_updates[field_name] = bool(val)
+                gate_updates[field_name] = val
 
-        updated_gates = (
-            update_manifest_manual_gates(manifest_path, gate_updates)
-            if gate_updates
-            else manifest.commercial_validation_gates.model_dump()
-        )
-
-        fin_record = None
-        if payload.revenue_amount is not None:
-            fin_record = ledger.upsert_run_financials(
-                run_id=manifest.run_id,
-                revenue_amount=payload.revenue_amount,
-                revenue_currency=payload.revenue_currency,
-                notes=payload.notes,
+        try:
+            updated_gates = (
+                update_manifest_manual_gates(manifest_path, gate_updates)
+                if gate_updates
+                else manifest.commercial_validation_gates.model_dump()
             )
+            fin_record = None
+            if payload.revenue_amount is not None:
+                fin_record = ledger.upsert_run_financials(
+                    run_id=manifest.run_id,
+                    revenue_amount=payload.revenue_amount,
+                    revenue_currency=payload.revenue_currency,
+                    notes=payload.notes,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc), resolved_token)) from None
 
         return JSONResponse(
             {
@@ -545,18 +835,30 @@ def create_app(
         video_id: str,
         payload: PublishActionPayload,
     ) -> JSONResponse:
-        _require_auth_api(request)
+        _require_auth_api(request, state_changing=True)
         manifest_path, manifest = _load_single_run(out_root, run_id)
         video = next((v for v in manifest.videos if v.video_id == video_id), None)
         if video is None:
-            raise HTTPException(status_code=404, detail=f"Video '{video_id}' not found in run")
+            raise HTTPException(status_code=404, detail="Video not found in run")
 
-        # Always block QA-failed videos before attempting live or approved publish
-        if not video.qa.passed:
+        # Always block QA-failed or render-errored videos before attempting publish
+        if not video.qa.passed or video.render_error:
             raise HTTPException(
                 status_code=400,
                 detail="Blocked by QA gate: video failed deterministic QA and cannot be published.",
             )
+
+        # Ensure video output path stays strictly within output_dir and is a non-symlink .mp4
+        raw_vp = Path(video.output_path)
+        if raw_vp.is_symlink():
+            raise HTTPException(status_code=403, detail="Symlink video target denied")
+        resolved_vp = raw_vp.resolve()
+        try:
+            resolved_vp.relative_to(out_root)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Video path outside output directory denied") from None
+        if resolved_vp.suffix.lower() != ".mp4":
+            raise HTTPException(status_code=403, detail="Only .mp4 files may be published")
 
         effective_approve = False
         effective_dry_run = True
@@ -576,14 +878,13 @@ def create_app(
             effective_dry_run = False
 
         custom_publisher: Publisher | None = None
-        if publisher_factory is not None:
-            custom_publisher = publisher_factory(
-                payload.platform,
-                post_mode=payload.post_mode,
-                media_base_url=payload.media_base_url,
-            )
-
         try:
+            if publisher_factory is not None:
+                custom_publisher = publisher_factory(
+                    payload.platform,
+                    post_mode=payload.post_mode,
+                    media_base_url=payload.media_base_url,
+                )
             report = publish_from_manifest(
                 manifest_path=manifest_path,
                 platform=payload.platform,
@@ -598,12 +899,12 @@ def create_app(
                 ledger=ledger,
             )
         except (ValueError, RuntimeError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc), resolved_token)) from None
 
         res_list = [r.model_dump(mode="json") for r in report.results]
         for r in res_list:
             if r.get("error"):
-                r["error"] = redact_secrets(str(r["error"]))
+                r["error"] = redact_secrets(str(r["error"]), resolved_token)
         return JSONResponse(
             {
                 "ok": report.failed_or_rejected_count == 0,

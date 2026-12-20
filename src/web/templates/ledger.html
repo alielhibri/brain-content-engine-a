@@ -28,7 +28,7 @@
       {% for p in publications %}
       <tr>
         <td>{{ p.created_at[:19] }}</td>
-        <td><a href="/runs/{{ p.run_id }}">{{ p.run_id }}</a> / {{ p.video_id }}</td>
+        <td><a href="/runs/{{ p.run_id|urlencode }}">{{ p.run_id }}</a> / {{ p.video_id }}</td>
         <td>{{ p.platform }}</td>
         <td>{{ 'DRY-RUN' if p.dry_run else 'LIVE' }}</td>
         <td>
@@ -68,7 +68,7 @@
       {% else %}
       {% for f in financials %}
       <tr>
-        <td><a href="/runs/{{ f.run_id }}">{{ f.run_id }}</a></td>
+        <td><a href="/runs/{{ f.run_id|urlencode }}">{{ f.run_id }}</a></td>
         <td>{{ "%.2f"|format(f.revenue_amount) }}</td>
         <td>{{ f.revenue_currency }}</td>
         <td>{{ f.updated_at[:19] }}</td>
@@ -102,7 +102,7 @@
       {% for r in reviews %}
       <tr>
         <td>{{ r.updated_at[:19] }}</td>
-        <td><a href="/runs/{{ r.run_id }}">{{ r.run_id }}</a> / {{ r.video_id }}</td>
+        <td><a href="/runs/{{ r.run_id|urlencode }}">{{ r.run_id }}</a> / {{ r.video_id }}</td>
         <td>
           <span class="badge {{ 'badge-pass' if r.decision == 'approved' else 'badge-fail' }}">{{ r.decision }}</span>
         </td>

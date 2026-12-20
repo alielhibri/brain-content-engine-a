@@ -1,14 +1,22 @@
 /* Brain Content Division — Lightweight Vanilla JS Control Room Handlers */
 
 async function postJson(url, body) {
+  const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+  const headers = { "Content-Type": "application/json", "Accept": "application/json" };
+  if (csrfMeta && csrfMeta.content) {
+    headers["X-CSRF-Token"] = csrfMeta.content;
+  }
   const resp = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "Accept": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
   const data = await resp.json().catch(() => ({ detail: `HTTP ${resp.status}` }));
   if (!resp.ok) {
-    throw new Error(data.detail || `Request failed (${resp.status})`);
+    const detail = Array.isArray(data.detail)
+      ? data.detail.map((e) => e.msg || "Validation error").join("; ")
+      : data.detail;
+    throw new Error(detail || `Request failed (${resp.status})`);
   }
   return data;
 }
@@ -36,7 +44,12 @@ document.addEventListener("submit", async (ev) => {
       notes: (form.querySelector('input[name="notes"]')?.value || "").trim(),
     };
     if (revInput && revInput.value.trim() !== "") {
-      payload.revenue_amount = parseFloat(revInput.value);
+      const parsedRev = Number(revInput.value.trim());
+      if (!Number.isFinite(parsedRev) || parsedRev < 0) {
+        showMsg(msgEl, "ERROR: Revenue must be a finite number >= 0.", "fail");
+        return;
+      }
+      payload.revenue_amount = parsedRev;
     }
     try {
       await postJson(`/api/runs/${encodeURIComponent(runId)}/gates`, payload);

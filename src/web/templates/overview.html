@@ -54,7 +54,7 @@
     <div class="run-row-top">
       <div class="run-title">
         <span class="badge badge-engine">{{ item.engine_badge }}</span>
-        <a href="/runs/{{ item.dir_name }}" class="mono">{{ m.run_id }}</a>
+        <a href="/runs/{{ item.dir_name|urlencode }}" class="mono">{{ m.run_id }}</a>
         <span class="badge">{{ m.variant_strategy.label }}</span>
         {% if m.variant_strategy.total_qa_passed == m.variant_strategy.total_expected_videos and m.variant_strategy.total_expected_videos > 0 %}
         <span class="badge badge-pass">QA {{ m.variant_strategy.total_qa_passed }}/{{ m.variant_strategy.total_expected_videos }}</span>
@@ -62,7 +62,7 @@
         <span class="badge badge-warn">QA {{ m.variant_strategy.total_qa_passed }}/{{ m.variant_strategy.total_expected_videos }}</span>
         {% endif %}
       </div>
-      <a class="btn btn-accent btn-sm" href="/runs/{{ item.dir_name }}">Review Videos ({{ m.videos|length }})</a>
+      <a class="btn btn-accent btn-sm" href="/runs/{{ item.dir_name|urlencode }}">Review Videos ({{ m.videos|length }})</a>
     </div>
 
     <div class="run-meta">

@@ -297,9 +297,13 @@ def main(argv: list[str] | None = None) -> int:
             return _run_command(args)
 
         if args.command == "serve":
+            import os
             import uvicorn
             from src.web.app import create_app
 
+            if not (1 <= args.port <= 65535):
+                raise ValueError(f"Invalid port {args.port}; must be between 1 and 65535.")
+            token_set = bool(os.environ.get("BRAIN_UI_TOKEN", "").strip())
             if args.host in {"0.0.0.0", "::"}:
                 print(
                     "WARNING: Binding to 0.0.0.0 exposes the review UI on all interfaces. "
@@ -307,8 +311,14 @@ def main(argv: list[str] | None = None) -> int:
                     "and set BRAIN_UI_TOKEN.",
                     file=sys.stderr,
                 )
+            elif args.host not in {"127.0.0.1", "localhost", "::1"} and not token_set:
+                print(
+                    f"WARNING: Binding to non-loopback host {args.host} without BRAIN_UI_TOKEN set. "
+                    "Set BRAIN_UI_TOKEN to require authentication for remote review.",
+                    file=sys.stderr,
+                )
             app = create_app(output_dir=Path(args.output_dir), db_path=Path(args.db_path))
-            uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+            uvicorn.run(app, host=args.host, port=args.port, log_level="info", server_header=False)
             return 0
 
         if args.command == "generate-short":

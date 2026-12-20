@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sqlite3
 import tempfile
@@ -95,7 +96,7 @@ class ContentLedger:
                 CREATE TABLE IF NOT EXISTS run_financials (
                     run_id TEXT PRIMARY KEY,
                     updated_at TEXT NOT NULL,
-                    revenue_amount REAL NOT NULL DEFAULT 0.0,
+                    revenue_amount REAL NOT NULL DEFAULT 0.0 CHECK(revenue_amount >= 0.0),
                     revenue_currency TEXT NOT NULL DEFAULT 'USD' CHECK(revenue_currency IN ('USD', 'EUR')),
                     notes TEXT NOT NULL DEFAULT ''
                 );
@@ -262,10 +263,14 @@ class ContentLedger:
         rejection_reason: str = "",
     ) -> dict[str, Any]:
         """Persist human Approve/Reject decision and optional rejection reason for a video."""
+        if not isinstance(decision, str):
+            raise ValueError("Review decision must be a string ('approved' or 'rejected')")
+        if not isinstance(rejection_reason, str):
+            raise ValueError("rejection_reason must be a string")
         norm_decision = decision.strip().lower()
         if norm_decision not in {"approved", "rejected"}:
             raise ValueError(f"Review decision must be 'approved' or 'rejected', got '{decision}'")
-        clean_reason = rejection_reason.strip()[:300] if norm_decision == "rejected" else ""
+        clean_reason = rejection_reason.replace("\x00", "").strip()[:300] if norm_decision == "rejected" else ""
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -313,12 +318,25 @@ class ContentLedger:
         notes: str = "",
     ) -> dict[str, Any]:
         """Record actual received EUR/USD revenue for a run in SQLite."""
+        if not isinstance(revenue_currency, str):
+            raise ValueError("revenue_currency must be 'USD' or 'EUR'")
+        if not isinstance(notes, str):
+            raise ValueError("notes must be a string")
         currency = revenue_currency.strip().upper()
         if currency not in {"USD", "EUR"}:
             raise ValueError(f"Currency must be 'USD' or 'EUR', got '{revenue_currency}'")
-        amount = round(float(revenue_amount), 2)
-        if amount < 0.0:
-            raise ValueError("revenue_amount must be >= 0")
+        if isinstance(revenue_amount, bool):
+            raise ValueError("revenue_amount must be a finite number, not bool")
+        try:
+            raw_amount = float(revenue_amount)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("revenue_amount must be a finite number") from exc
+        if not math.isfinite(raw_amount) or raw_amount < 0.0:
+            raise ValueError("revenue_amount must be a finite number >= 0")
+        amount = round(raw_amount, 2)
+        if not math.isfinite(amount):
+            raise ValueError("revenue_amount must be a finite number >= 0")
+        clean_notes = notes.replace("\x00", "").strip()[:500]
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -331,7 +349,7 @@ class ContentLedger:
                     revenue_currency = excluded.revenue_currency,
                     notes = excluded.notes
                 """,
-                (run_id, now_iso, amount, currency, notes.strip()[:500]),
+                (run_id, now_iso, amount, currency, clean_notes),
             )
             row = conn.execute(
                 "SELECT * FROM run_financials WHERE run_id = ?", (run_id,)
@@ -382,13 +400,15 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 
 def update_manifest_published_gate(manifest_path: Path, published: bool = True) -> None:
     """Update commercial_validation_gates.published in manifest.json atomically and durably."""
+    if not isinstance(published, bool):
+        raise ValueError(f"Gate 'published' value must be a bool, got {type(published).__name__}")
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Manifest JSON root must be an object: {manifest_path}")
     gates = raw.setdefault("commercial_validation_gates", {})
     if not isinstance(gates, dict):
         raise ValueError(f"Manifest commercial_validation_gates must be an object: {manifest_path}")
-    gates["published"] = bool(published)
+    gates["published"] = published
     _atomic_write_json(manifest_path, raw)
 
 
@@ -397,9 +417,14 @@ def update_manifest_manual_gates(
     updates: dict[str, bool],
 ) -> dict[str, bool]:
     """Atomically update allowed manual commercial validation gates in manifest.json."""
+    if not isinstance(updates, dict):
+        raise ValueError("Gate updates must be a mapping of gate names to booleans")
     unknown = set(updates.keys()) - MANUAL_COMMERCIAL_GATES
     if unknown:
         raise ValueError(f"Cannot manually update non-manual gate(s): {sorted(unknown)}")
+    for k, v in updates.items():
+        if not isinstance(v, bool):
+            raise ValueError(f"Gate '{k}' value must be a bool, got {type(v).__name__}")
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Manifest JSON root must be an object: {manifest_path}")
@@ -407,6 +432,6 @@ def update_manifest_manual_gates(
     if not isinstance(gates, dict):
         raise ValueError(f"Manifest commercial_validation_gates must be an object: {manifest_path}")
     for k, v in updates.items():
-        gates[k] = bool(v)
+        gates[k] = v
     _atomic_write_json(manifest_path, raw)
     return {k: bool(v) for k, v in gates.items()}
