@@ -24,11 +24,25 @@ _MAX_VOL_RE = re.compile(r"max_volume:\s*(-?[\d.]+)\s*dB")
 _BLACK_DUR_RE = re.compile(r"black_duration:([\d.]+)")
 
 
+def _safe_float(val: object) -> float:
+    try:
+        return float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _safe_int(val: object) -> int:
+    try:
+        return int(val)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return 0
+
+
 def run_qa_checks(
     video_path: Path,
     campaign: CampaignConfig,
     *,
-    duration_tolerance_sec: float = 1.0,
+    duration_tolerance_sec: float = 0.5,
     min_max_volume_db: float = -45.0,
     min_mean_volume_db: float = -65.0,
     max_black_ratio: float = 0.25,
@@ -69,7 +83,11 @@ def run_qa_checks(
         record("ffprobe_valid", False, f"ffprobe failed: {probe.stderr.strip()}")
         return QAResult(passed=False, checks=checks, errors=errors)
 
-    info = json.loads(probe.stdout)
+    try:
+        info = json.loads(probe.stdout)
+    except json.JSONDecodeError:
+        record("ffprobe_valid", False, "ffprobe returned unparseable output")
+        return QAResult(passed=False, checks=checks, errors=errors)
     streams = info.get("streams", [])
     fmt = info.get("format", {})
 
@@ -88,8 +106,8 @@ def run_qa_checks(
             f"Video codec is '{v_codec}' (expected 'h264')",
             v_codec,
         )
-        width = int(v_stream.get("width", 0))
-        height = int(v_stream.get("height", 0))
+        width = _safe_int(v_stream.get("width"))
+        height = _safe_int(v_stream.get("height"))
         record(
             "resolution",
             width == 1080 and height == 1920,
@@ -110,7 +128,7 @@ def run_qa_checks(
         )
 
     # Duration bounds
-    duration = float(fmt.get("duration", 0.0))
+    duration = _safe_float(fmt.get("duration"))
     min_allowed = campaign.min_clip_duration_sec - duration_tolerance_sec
     max_allowed = campaign.max_clip_duration_sec + duration_tolerance_sec
     dur_ok = min_allowed <= duration <= max_allowed

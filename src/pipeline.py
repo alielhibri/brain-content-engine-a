@@ -11,7 +11,7 @@ from src.config import CampaignConfig
 from src.ideate import generate_ideation_plan
 from src.ingest import ingest_media
 from src.manifest import build_run_manifest, write_manifest
-from src.models import RenderedVideoRecord, RunManifest
+from src.models import QAResult, RenderedVideoRecord, RunManifest
 from src.providers.base import LLMProvider
 from src.qa import run_qa_checks
 from src.renderers.base import Renderer, RenderJob
@@ -96,7 +96,31 @@ def run_pipeline(
     rendered_records: list[RenderedVideoRecord] = []
     if not dry_run:
         def _render_and_qa(job: RenderJob) -> RenderedVideoRecord:
-            res = active_renderer.render_variant(job)
+            try:
+                res = active_renderer.render_variant(job)
+            except Exception as exc:  # record the failure; never lose the manifest/other videos
+                return RenderedVideoRecord(
+                    video_id=job.video_id,
+                    clip_index=job.clip.clip_index,
+                    variant_index=job.variant.variant_index,
+                    hook_style=job.variant.hook_style,
+                    hook_banner_text=job.variant.hook_banner_text,
+                    opening_sfx=job.variant.opening_sfx,
+                    visual_variation=job.variant.visual_variation,
+                    start_sec=job.clip.start_sec,
+                    end_sec=job.clip.end_sec,
+                    duration_sec=job.clip.duration_sec,
+                    title=job.variant.title,
+                    caption=job.variant.caption,
+                    hashtags=job.variant.hashtags,
+                    output_path=str(job.output_path),
+                    subtitle_path=str(job.subtitle_path),
+                    encoder_used="none",
+                    render_duration_sec=0.0,
+                    file_size_bytes=0,
+                    qa=QAResult(passed=False, errors=[f"render: {exc}"]),
+                    render_error=str(exc)[:2000],
+                )
             qa_res = run_qa_checks(res.output_path, campaign)
             return RenderedVideoRecord(
                 video_id=job.video_id,

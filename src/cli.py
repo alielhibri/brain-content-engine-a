@@ -216,98 +216,106 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "run":
-        campaign = load_campaign_config(
-            args.campaign,
-            clips_override=args.clips,
-            variants_override=args.variants,
-            cpu_slots_override=args.cpu_slots,
-            prefer_vaapi_override=True if args.vaapi else None,
-            use_nice_override=False if args.no_nice else None,
-        )
+    try:
+        if args.command == "run":
+            return _run_command(args)
 
-        provider: LLMProvider
-        if args.mock_llm:
-            provider = MockLLMProvider()
-        else:
-            provider = DeepSeekProvider(model=args.deepseek_model)
-
-        manifest, manifest_path = run_pipeline(
-            input_source=args.input,
-            campaign=campaign,
-            provider=provider,
-            renderer=FFmpegRenderer(),
-            output_root=Path(args.output_dir),
-            dry_run=args.dry_run,
-            run_id=args.run_id,
-        )
-        print(_format_summary(manifest, manifest_path))
-        if not args.dry_run and not manifest.commercial_validation_gates.finished:
-            return 2
-        return 0
-
-    if args.command == "publish":
-        # Default to dry-run unless --approve is explicitly passed
-        effective_dry_run = not bool(args.approve)
-        report = publish_from_manifest(
-            manifest_path=Path(args.manifest),
-            platform=args.platform,
-            schedule_at=args.schedule_at,
-            approve=bool(args.approve),
-            dry_run=effective_dry_run,
-            trial_reel=bool(args.trial_reel),
-            post_mode=args.post_mode,
-            media_base_url=args.media_base_url,
-            video_ids=args.video_ids,
-            db_path=Path(args.db_path),
-        )
-        print(_format_publish_summary(report))
-        if report.failed_or_rejected_count > 0:
-            return 2
-        return 0
-
-    if args.command == "research":
-        if args.research_command == "outliers":
-            cfg = load_research_config(args.config)
-            report, json_path, md_path = run_outlier_research(
-                config=cfg,
-                output_dir=Path(args.output_dir),
-                mock_api=bool(args.mock_api),
-            )
-            print("=" * 72)
-            print(f"YOUTUBE SHORTS OUTLIER RESEARCH — {report.niche_name}")
-            print("=" * 72)
-            print(
-                f"Quota Used:     {report.quota.units_used} / {report.quota.daily_quota_cap} units "
-                f"({report.quota.units_remaining} remaining)"
-            )
-            print(f"Channels:       {len(report.channel_baselines)} | Outliers: {len(report.outliers)}")
-            print(f"JSON Report:    {json_path}")
-            print(f"Markdown:       {md_path}")
-            if report.outliers:
-                print("-" * 72)
-                for o in report.outliers[:5]:
-                    print(f"  #{o.rank} [{o.outlier_score:.2f}x] {o.channel_title}: {o.title} ({o.view_count:,} views)")
-            print("=" * 72)
-            return 0
-
-        if args.research_command == "import-reels":
-            summary = import_reel_inbox(
-                input_path=Path(args.input),
+        if args.command == "publish":
+            # Default to dry-run unless --approve is explicitly passed
+            effective_dry_run = not bool(args.approve)
+            report = publish_from_manifest(
+                manifest_path=Path(args.manifest),
+                platform=args.platform,
+                schedule_at=args.schedule_at,
+                approve=bool(args.approve),
+                dry_run=effective_dry_run,
+                trial_reel=bool(args.trial_reel),
+                post_mode=args.post_mode,
+                media_base_url=args.media_base_url,
+                video_ids=args.video_ids,
                 db_path=Path(args.db_path),
             )
-            print("=" * 72)
-            print("REEL INBOX REFERENCE IMPORT COMPLETE")
-            print("=" * 72)
-            print(f"Input File:         {summary.input_path}")
-            print(f"Trust Label:        {summary.trust_label}")
-            print(f"Parsed Entries:     {summary.total_parsed}")
-            print(f"Inserted New:       {summary.inserted_new}")
-            print(f"Skipped Duplicates: {summary.skipped_duplicates}")
-            print("=" * 72)
+            print(_format_publish_summary(report))
+            if report.failed_or_rejected_count > 0:
+                return 2
             return 0
 
+        if args.command == "research":
+            if args.research_command == "outliers":
+                cfg = load_research_config(args.config)
+                report, json_path, md_path = run_outlier_research(
+                    config=cfg,
+                    output_dir=Path(args.output_dir),
+                    mock_api=bool(args.mock_api),
+                )
+                print("=" * 72)
+                print(f"YOUTUBE SHORTS OUTLIER RESEARCH — {report.niche_name}")
+                print("=" * 72)
+                print(
+                    f"Quota Used:     {report.quota.units_used} / {report.quota.daily_quota_cap} units "
+                    f"({report.quota.units_remaining} remaining)"
+                )
+                print(f"Channels:       {len(report.channel_baselines)} | Outliers: {len(report.outliers)}")
+                print(f"JSON Report:    {json_path}")
+                print(f"Markdown:       {md_path}")
+                if report.outliers:
+                    print("-" * 72)
+                    for o in report.outliers[:5]:
+                        print(f"  #{o.rank} [{o.outlier_score:.2f}x] {o.channel_title}: {o.title} ({o.view_count:,} views)")
+                print("=" * 72)
+                return 0
+
+            if args.research_command == "import-reels":
+                summary = import_reel_inbox(
+                    input_path=Path(args.input),
+                    db_path=Path(args.db_path),
+                )
+                print("=" * 72)
+                print("REEL INBOX REFERENCE IMPORT COMPLETE")
+                print("=" * 72)
+                print(f"Input File:         {summary.input_path}")
+                print(f"Trust Label:        {summary.trust_label}")
+                print(f"Parsed Entries:     {summary.total_parsed}")
+                print(f"Inserted New:       {summary.inserted_new}")
+                print(f"Skipped Duplicates: {summary.skipped_duplicates}")
+                print("=" * 72)
+                return 0
+    except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     return 1
+
+
+def _run_command(args: argparse.Namespace) -> int:
+    campaign = load_campaign_config(
+        args.campaign,
+        clips_override=args.clips,
+        variants_override=args.variants,
+        cpu_slots_override=args.cpu_slots,
+        prefer_vaapi_override=True if args.vaapi else None,
+        use_nice_override=False if args.no_nice else None,
+    )
+
+    provider: LLMProvider
+    if args.mock_llm:
+        provider = MockLLMProvider()
+    else:
+        provider = DeepSeekProvider(model=args.deepseek_model)
+
+    manifest, manifest_path = run_pipeline(
+        input_source=args.input,
+        campaign=campaign,
+        provider=provider,
+        renderer=FFmpegRenderer(),
+        output_root=Path(args.output_dir),
+        dry_run=args.dry_run,
+        run_id=args.run_id,
+    )
+    print(_format_summary(manifest, manifest_path))
+    if not args.dry_run and not manifest.commercial_validation_gates.finished:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

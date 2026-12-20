@@ -40,6 +40,9 @@ class DeepSeekProvider(LLMProvider):
         model: str = "deepseek-chat",
         base_url: str = "https://api.deepseek.com",
         timeout_sec: float = 90.0,
+        max_retries: int = 3,
+        backoff_sec: float = 2.0,
+        transport: httpx.BaseTransport | None = None,
         pricing_table: dict[str, dict[str, float]] | None = None,
     ) -> None:
         self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY", "")
@@ -50,6 +53,9 @@ class DeepSeekProvider(LLMProvider):
         self.model_name = model
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
+        self.max_retries = max(0, min(max_retries, 6))
+        self.backoff_sec = backoff_sec
+        self._transport = transport
         self.pricing_table = pricing_table or DEFAULT_DEEPSEEK_PRICING_PER_1M
 
     def estimate_cost_usd(
@@ -59,10 +65,12 @@ class DeepSeekProvider(LLMProvider):
         output_tokens: int,
         cached_tokens: int = 0,
     ) -> float:
-        rates = self.pricing_table.get(
-            self.model_name,
-            DEFAULT_DEEPSEEK_PRICING_PER_1M["deepseek-chat"],
-        )
+        rates = self.pricing_table.get(self.model_name)
+        if rates is None:
+            raise ValueError(
+                f"No pricing configured for model '{self.model_name}'. Pass pricing_table= with "
+                f"input_cache_miss/input_cache_hit/output USD per 1M tokens; refusing to guess cost."
+            )
         uncached_input = max(0, input_tokens - cached_tokens)
         cost = (
             (uncached_input / 1_000_000.0) * rates["input_cache_miss"]
@@ -100,15 +108,51 @@ class DeepSeekProvider(LLMProvider):
         }
 
         t0 = time.perf_counter()
-        with httpx.Client(timeout=self.timeout_sec) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        data: dict[str, Any] | None = None
+        last_err: Exception | None = None
+        with httpx.Client(timeout=self.timeout_sec, transport=self._transport) as client:
+            for attempt in range(self.max_retries + 1):
+                try:
+                    resp = client.post(url, headers=headers, json=payload)
+                    if resp.status_code in (408, 429) or resp.status_code >= 500:
+                        raise httpx.HTTPStatusError(
+                            f"retryable status {resp.status_code}", request=resp.request, response=resp
+                        )
+                    resp.raise_for_status()  # other 4xx (auth, bad request) are not retried
+                    data = resp.json()
+                    break
+                except (httpx.TransportError, ValueError) as exc:
+                    last_err = exc
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in (408, 429) and exc.response.status_code < 500:
+                        raise
+                    last_err = exc
+                if attempt < self.max_retries:
+                    time.sleep(self.backoff_sec * (2**attempt))
+        if data is None:
+            raise RuntimeError(
+                f"DeepSeek request failed after {self.max_retries + 1} attempts: {last_err}"
+            ) from last_err
         latency = round(time.perf_counter() - t0, 4)
 
-        content = data["choices"][0]["message"]["content"]
-        parsed = json.loads(content)
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError(f"Malformed DeepSeek response (no choices/content): {str(data)[:300]}") from exc
+        try:
+            parsed = json.loads(content)
+        except (TypeError, json.JSONDecodeError) as exc:
+            # Tokens were still billed; surface usage via error so callers can ledger it
+            err = ValueError(f"DeepSeek returned non-JSON content: {str(content)[:300]}")
+            err.usage = self._usage_from(data, latency)  # type: ignore[attr-defined]
+            raise err from exc
+        if not isinstance(parsed, dict):
+            err = ValueError("DeepSeek JSON root must be an object")
+            err.usage = self._usage_from(data, latency)  # type: ignore[attr-defined]
+            raise err
+        return LLMResponse(content=content, parsed_json=parsed, usage=self._usage_from(data, latency))
 
+    def _usage_from(self, data: dict[str, Any], latency: float) -> LLMUsage:
         usage_raw = data.get("usage", {})
         input_tokens = int(usage_raw.get("prompt_tokens", 0))
         output_tokens = int(usage_raw.get("completion_tokens", 0))
@@ -135,4 +179,4 @@ class DeepSeekProvider(LLMProvider):
             cost_usd=cost_usd,
             latency_sec=latency,
         )
-        return LLMResponse(content=content, parsed_json=parsed, usage=usage)
+        return usage

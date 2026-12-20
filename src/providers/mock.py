@@ -114,7 +114,7 @@ class MockLLMProvider(LLMProvider):
                 tpl = HOOK_TEMPLATES[(var_idx - 1) % len(HOOK_TEMPLATES)]
                 suffix = f" #{var_idx}" if var_idx > len(HOOK_TEMPLATES) else ""
                 style_name = f"{tpl['hook_style']}{suffix}"
-                banner_text = f"{tpl['banner_prefix']} (CLIP {clip_idx})"
+                banner_text = f"{tpl['banner_prefix']} (CLIP {clip_idx}{suffix.replace(' #', ' V') if suffix else ''})"
                 disclosure_str = (" " + " ".join(required_disclosures)) if required_disclosures else ""
                 hashtags = list(
                     dict.fromkeys(

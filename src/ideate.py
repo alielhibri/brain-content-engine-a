@@ -19,6 +19,20 @@ AVAILABLE_SFX_TAGS = ["whoosh", "vine_boom", "impact", "pop", "riser"]
 AVAILABLE_VISUAL_VARIATIONS = ["zoom_punch", "subtle_push", "cut_in", "static_bold", "pan_drift"]
 
 
+MAX_IDEATION_ATTEMPTS = 2  # retries after the first attempt (bounded cost)
+
+
+def _accumulate(total: LLMUsage, usage: LLMUsage | None) -> None:
+    if usage is None:
+        return
+    total.input_tokens += usage.input_tokens
+    total.output_tokens += usage.output_tokens
+    total.cached_tokens += usage.cached_tokens
+    total.total_tokens += usage.total_tokens
+    total.cost_usd = round(total.cost_usd + usage.cost_usd, 8)
+    total.latency_sec = round(total.latency_sec + usage.latency_sec, 4)
+
+
 @dataclass
 class IdeationResult:
     plan: IdeationPlan
@@ -104,6 +118,9 @@ def _validate_and_enforce_campaign_rules(
             f"Ideation returned {len(plan.clips)} clips, expected exactly {campaign.num_clips}"
         )
 
+    if sorted(c.clip_index for c in plan.clips) != list(range(1, len(plan.clips) + 1)):
+        raise ValueError("clip_index values must be 1..N and unique")
+
     for clip in plan.clips:
         if len(clip.variants) != campaign.variants_per_clip:
             raise ValueError(
@@ -116,11 +133,18 @@ def _validate_and_enforce_campaign_rules(
                 f"Clip {clip.clip_index} end_sec={clip.end_sec} exceeds video duration {video_duration_sec}"
             )
         dur = clip.end_sec - clip.start_sec
-        if dur < campaign.min_clip_duration_sec - 0.5 or dur > campaign.max_clip_duration_sec + 0.5:
+        if dur < campaign.min_clip_duration_sec - 0.05 or dur > campaign.max_clip_duration_sec + 0.05:
             raise ValueError(
                 f"Clip {clip.clip_index} duration {dur:.2f}s outside campaign bounds "
                 f"[{campaign.min_clip_duration_sec}, {campaign.max_clip_duration_sec}]"
             )
+
+        hook_styles = [v.hook_style.strip().lower() for v in clip.variants]
+        banners = [" ".join(v.hook_banner_text.split()).lower() for v in clip.variants]
+        if len(set(hook_styles)) != len(hook_styles) or len(set(banners)) != len(banners):
+            raise ValueError(f"Clip {clip.clip_index} variants must have distinct hook_style and hook_banner_text")
+        if sorted(v.variant_index for v in clip.variants) != list(range(1, len(clip.variants) + 1)):
+            raise ValueError(f"Clip {clip.clip_index} variant_index values must be 1..N")
 
         # Enforce required hashtags and disclosures deterministically
         for var in clip.variants:
@@ -159,14 +183,36 @@ def generate_ideation_plan(
         "required_disclosures": campaign.required_disclosures,
     }
 
-    response = provider.generate_json(
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        json_schema=IdeationPlan.model_json_schema(),
-        context=context,
-    )
-
-    raw_json = response.parsed_json if response.parsed_json is not None else json.loads(response.content)
-    plan = IdeationPlan.model_validate(raw_json)
-    plan = _validate_and_enforce_campaign_rules(plan, campaign, transcript.duration_sec)
-    return IdeationResult(plan=plan, usage=response.usage)
+    total = LLMUsage(provider=provider.provider_name, model=provider.model_name)
+    last_err: Exception | None = None
+    for attempt in range(1 + MAX_IDEATION_ATTEMPTS):
+        retry_note = (
+            ""
+            if last_err is None
+            else f"\n\nYour previous answer was rejected: {last_err}. Fix it and return valid JSON only."
+        )
+        try:
+            response = provider.generate_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt + retry_note,
+                json_schema=IdeationPlan.model_json_schema(),
+                context=context,
+            )
+        except ValueError as exc:  # non-JSON / malformed provider output; billed usage may be attached
+            _accumulate(total, getattr(exc, "usage", None))
+            last_err = exc
+            continue
+        _accumulate(total, response.usage)
+        try:
+            raw_json = (
+                response.parsed_json if response.parsed_json is not None else json.loads(response.content)
+            )
+            plan = IdeationPlan.model_validate(raw_json)
+            plan = _validate_and_enforce_campaign_rules(plan, campaign, transcript.duration_sec)
+        except (ValueError, TypeError) as exc:  # pydantic ValidationError subclasses ValueError
+            last_err = exc
+            continue
+        return IdeationResult(plan=plan, usage=total)
+    raise ValueError(
+        f"Ideation failed after {1 + MAX_IDEATION_ATTEMPTS} attempts: {last_err}"
+    ) from last_err

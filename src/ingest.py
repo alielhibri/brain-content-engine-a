@@ -50,9 +50,14 @@ def probe_video_duration(video_path: Path) -> float:
         "json",
         str(video_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    data = json.loads(proc.stdout)
-    duration = float(data.get("format", {}).get("duration", 0.0))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise ValueError(f"ffprobe could not read {video_path}: {proc.stderr.strip()[:300]}")
+    data = json.loads(proc.stdout or "{}")
+    try:
+        duration = float(data.get("format", {}).get("duration", 0.0))
+    except (TypeError, ValueError):
+        duration = 0.0
     if duration <= 0.0:
         raise ValueError(f"Could not determine positive duration for {video_path}")
     return round(duration, 3)
@@ -186,7 +191,10 @@ def _extract_embedded_subtitle(video_path: Path, work_dir: Path) -> Path | None:
     proc = subprocess.run(probe_cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         return None
-    data = json.loads(proc.stdout or "{}")
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return None
     streams = data.get("streams", [])
     if not streams:
         return None
@@ -211,7 +219,12 @@ def _extract_embedded_subtitle(video_path: Path, work_dir: Path) -> Path | None:
 
 def _download_with_yt_dlp(url: str, work_dir: Path) -> tuple[Path, Path | None]:
     """Download video and any available subtitles using yt-dlp."""
-    import yt_dlp  # Lazy import so unit tests without network stay lightweight
+    try:
+        import yt_dlp  # Lazy import so unit tests without network stay lightweight
+    except ImportError as exc:
+        raise RuntimeError(
+            "URL input requires 'yt-dlp' (pip install yt-dlp); or pass a local .mp4 path."
+        ) from exc
 
     work_dir.mkdir(parents=True, exist_ok=True)
     outtmpl = str(work_dir / "source_%(id)s.%(ext)s")
@@ -238,7 +251,7 @@ def _download_with_yt_dlp(url: str, work_dir: Path) -> tuple[Path, Path | None]:
     if sub_file is None:
         # Check any vtt/srt downloaded alongside in work_dir
         for ext in ("*.en.vtt", "*.vtt", "*.en.srt", "*.srt"):
-            matches = sorted(work_dir.glob(ext))
+            matches = sorted(work_dir.glob(f"{video_file.stem}{ext[1:]}"))
             if matches:
                 sub_file = matches[0]
                 break
@@ -252,7 +265,14 @@ def _transcribe_with_faster_whisper(
     resources: ResourceConfig,
 ) -> Transcript:
     """Fallback transcription via faster-whisper on CPU int8 with word timestamps."""
-    from faster_whisper import WhisperModel
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "No captions were found for this video and the optional dependency 'faster-whisper' "
+            "is not installed. Install it (pip install faster-whisper) or provide a sidecar "
+            ".srt/.vtt next to the video."
+        ) from exc
 
     model = WhisperModel(
         resources.whisper_model,
@@ -260,11 +280,21 @@ def _transcribe_with_faster_whisper(
         compute_type=resources.whisper_compute_type,
         cpu_threads=max(1, min(4, resources.local_cpu_slots * 2)),
     )
-    raw_segments, info = model.transcribe(
-        str(video_path),
-        word_timestamps=True,
-        vad_filter=True,
+    # Decode audio with FFmpeg ourselves (16 kHz mono float32 PCM) and pass a numpy array:
+    # independent of PyAV version quirks (av.open(metadata_errors=...) crashes on some installs).
+    import numpy as np
+
+    dec = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+        capture_output=True,
     )
+    if dec.returncode != 0 or not dec.stdout:
+        raise RuntimeError(
+            f"Could not extract audio for transcription: {dec.stderr.decode(errors='replace').strip()[:300]}"
+        )
+    audio = np.frombuffer(dec.stdout, dtype=np.float32)
+    raw_segments_iter, info = model.transcribe(audio, word_timestamps=True, vad_filter=True)
+    raw_segments = list(raw_segments_iter)
 
     segments: list[TranscriptSegment] = []
     all_words: list[WordTimestamp] = []

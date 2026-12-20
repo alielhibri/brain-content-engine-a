@@ -30,7 +30,7 @@ def build_run_manifest(
 ) -> RunManifest:
     """Assemble the complete RunManifest with measured costs, render timings, and 6 commercial gates."""
     total_expected = campaign.total_expected_videos
-    total_rendered = len(videos)
+    total_rendered = sum(1 for v in videos if v.render_error is None)
     total_qa_passed = sum(1 for v in videos if v.qa.passed)
 
     total_render_sec = round(sum(v.render_duration_sec for v in videos), 3)

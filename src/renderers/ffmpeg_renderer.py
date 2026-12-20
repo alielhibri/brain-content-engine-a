@@ -104,10 +104,25 @@ def generate_hook_banner_png(
     )
 
     # Main hook headline text (wrapped up to 2 lines)
+    # Control chars / newlines collapse to spaces; fit text inside the card (never silently drop words)
+    clean_text = " ".join("".join(ch if ch.isprintable() else " " for ch in banner_text).upper().split())
+    if not clean_text:
+        clean_text = "WATCH THIS"
+    max_text_w = width - 90
+    wrapped: list[str] = []
     text_font = _load_bold_font(46)
-    wrapped = textwrap.wrap(banner_text.upper().strip(), width=26)[:2]
-    if not wrapped:
-        wrapped = ["WATCH THIS"]
+    for size, wrap_w in ((46, 26), (40, 30), (34, 36), (30, 42)):
+        text_font = _load_bold_font(size)
+        wrapped = textwrap.wrap(clean_text, width=wrap_w, break_long_words=True)
+        fits = len(wrapped) <= 2 and all(
+            draw.textlength(line, font=text_font) <= max_text_w for line in wrapped
+        )
+        if fits:
+            break
+    else:
+        wrapped = textwrap.wrap(clean_text, width=42, break_long_words=True)[:2]
+        if wrapped:
+            wrapped[-1] = wrapped[-1][:39].rstrip() + "..."
 
     y_start = 112 if len(wrapped) == 2 else 142
     line_gap = 58
@@ -145,6 +160,16 @@ def _vaapi_available(device: str) -> bool:
         text=True,
     )
     return proc.returncode == 0 and "h264_vaapi" in proc.stdout
+
+
+def _has_audio_stream(path: Path) -> bool:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+         "stream=index", "-of", "csv=p=0", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
 def _even(val: int) -> int:
@@ -302,7 +327,12 @@ class FFmpegRenderer(Renderer):
             filters.append(f"[{current_v}]format=yuv420p[v_out]")
 
         # Audio chain: speech + optional opening SFX + optional ducked BGM
-        filters.append("[0:a]aresample=48000,aformat=channel_layouts=stereo[a_speech]")
+        if _has_audio_stream(job.source_video):
+            filters.append("[0:a]aresample=48000,aformat=channel_layouts=stereo[a_speech]")
+        else:
+            filters.append(
+                f"anullsrc=r=48000:cl=stereo,atrim=duration={clip_dur:.3f},asetpts=PTS-STARTPTS[a_speech]"
+            )
         main_audio = "a_speech"
 
         if sfx_idx is not None:
@@ -384,26 +414,35 @@ class FFmpegRenderer(Renderer):
         encoder_used = "h264_vaapi" if try_vaapi else "libx264"
 
         t0 = time.perf_counter()
-        if try_vaapi:
-            vaapi_cmd = self._build_ffmpeg_cmd(job, banner_png, use_vaapi=True)
-            proc = subprocess.run(vaapi_cmd, capture_output=True, text=True)
-            if proc.returncode != 0:
-                # Clean fallback to libx264 -preset veryfast
-                encoder_used = "libx264"
-                cpu_cmd = self._build_ffmpeg_cmd(job, banner_png, use_vaapi=False)
-                cpu_proc = subprocess.run(cpu_cmd, capture_output=True, text=True)
-                if cpu_proc.returncode != 0:
-                    raise RuntimeError(
-                        f"FFmpeg render failed for {job.video_id} (VAAPI fallback to libx264): "
-                        f"{cpu_proc.stderr.strip()}"
-                    )
-        else:
-            cpu_cmd = self._build_ffmpeg_cmd(job, banner_png, use_vaapi=False)
-            cpu_proc = subprocess.run(cpu_cmd, capture_output=True, text=True)
-            if cpu_proc.returncode != 0:
-                raise RuntimeError(
-                    f"FFmpeg render failed for {job.video_id}: {cpu_proc.stderr.strip()}"
+        try:
+            proc = None
+            if try_vaapi:
+                proc = subprocess.run(
+                    self._build_ffmpeg_cmd(job, banner_png, use_vaapi=True),
+                    capture_output=True,
+                    text=True,
                 )
+                if proc.returncode != 0:
+                    # Clean fallback to libx264 (discard any partial VAAPI output)
+                    encoder_used = "libx264"
+                    job.output_path.unlink(missing_ok=True)
+                    proc = None
+            if proc is None:
+                proc = subprocess.run(
+                    self._build_ffmpeg_cmd(job, banner_png, use_vaapi=False),
+                    capture_output=True,
+                    text=True,
+                )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"FFmpeg render failed for {job.video_id} ({encoder_used}): "
+                    f"{proc.stderr.strip()[-2000:]}"
+                )
+        except BaseException:
+            job.output_path.unlink(missing_ok=True)  # never leave truncated .mp4 behind
+            raise
+        finally:
+            banner_png.unlink(missing_ok=True)
 
         elapsed = round(time.perf_counter() - t0, 3)
         file_size = job.output_path.stat().st_size if job.output_path.exists() else 0

@@ -43,10 +43,10 @@ def format_ass_time(seconds: float) -> str:
 
 def _escape_ass_text(text: str) -> str:
     return (
-        text.replace("\\", r"\\")
-        .replace("{", r"\{")
-        .replace("}", r"\}")
-        .replace("\n", " ")
+        "".join(ch if ch.isprintable() else " " for ch in text)
+        .replace("\\", "/")  # backslash would start an ASS override/escape sequence
+        .replace("{", "(")
+        .replace("}", ")")
         .strip()
     )
 
@@ -57,6 +57,7 @@ def chunk_words(
     min_words: int = 2,
     max_words: int = 3,
     max_gap_sec: float = 0.65,
+    max_chars: int = 22,
 ) -> list[list[WordTimestamp]]:
     """Group word timestamps into punchy 2-3 word chunks for word-pop display."""
     if not words:
@@ -69,7 +70,8 @@ def chunk_words(
         if current:
             gap = w.start - current[-1].end
             ends_sentence = current[-1].word.endswith((".", "!", "?"))
-            if len(current) >= max_words or (len(current) >= min_words and (gap > max_gap_sec or ends_sentence)):
+            joined_len = sum(len(x.word) + 1 for x in current) + len(w.word)
+            if joined_len > max_chars or len(current) >= max_words or (len(current) >= min_words and (gap > max_gap_sec or ends_sentence)):
                 chunks.append(current)
                 current = []
         current.append(w)
@@ -112,7 +114,7 @@ def build_ass_subtitles(
         "ScriptType: v4.00+\n"
         "PlayResX: 1080\n"
         "PlayResY: 1920\n"
-        "WrapStyle: 2\n"
+        "WrapStyle: 0\n"
         "ScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "

@@ -117,6 +117,7 @@ class RenderedVideoRecord(BaseModel):
     render_duration_sec: float
     file_size_bytes: int
     qa: QAResult
+    render_error: str | None = None
 
 
 class CostLedger(BaseModel):
