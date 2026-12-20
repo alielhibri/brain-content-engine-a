@@ -1,4 +1,4 @@
-"""CLI entrypoint: python -m src.cli run --input ... --campaign ..."""
+"""CLI entrypoint: python -m src.cli <run|publish|research> ..."""
 
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ from src.pipeline import run_pipeline
 from src.providers.base import LLMProvider
 from src.providers.deepseek import DeepSeekProvider
 from src.providers.mock import MockLLMProvider
+from src.publish.ledger import DEFAULT_DB_PATH
+from src.publish.service import PublishBatchReport, publish_from_manifest
 from src.renderers.ffmpeg_renderer import FFmpegRenderer
+from src.research.reel_inbox import import_reel_inbox
+from src.research.youtube_outliers import load_research_config, run_outlier_research
 
 
 def _format_summary(manifest: RunManifest, manifest_path: Path) -> str:
@@ -65,13 +69,42 @@ def _format_summary(manifest: RunManifest, manifest_path: Path) -> str:
     return "\n".join(lines)
 
 
+def _format_publish_summary(report: PublishBatchReport) -> str:
+    mode_label = "DRY RUN (no live API calls)" if report.dry_run else "LIVE APPROVED"
+    lines = [
+        "=" * 72,
+        "BRAIN CONTENT DIVISION — SCHEDULED PUBLISHING REPORT",
+        "=" * 72,
+        f"Run ID:            {report.run_id}",
+        f"Platform:          {report.platform}",
+        f"Mode:              {mode_label}",
+        f"Manifest:          {report.manifest_path}",
+        f"Published Gate:    {'UPDATED -> True' if report.manifest_published_gate_updated else 'unchanged'}",
+        f"Total Processed:   {len(report.results)} | Live Success: {report.live_success_count} | Failed/Rejected: {report.failed_or_rejected_count}",
+        "-" * 72,
+    ]
+    for r in report.results:
+        post_part = f" | post_id={r.platform_post_id}" if r.platform_post_id else ""
+        sched_part = f" | schedule={r.scheduled_at}" if r.scheduled_at else ""
+        lines.append(f"  - {r.video_id} [{r.status.upper()}]{post_part}{sched_part}")
+        if r.error:
+            lines.append(f"      ! ERROR: {r.error}")
+        for w in r.warnings:
+            lines.append(f"      * WARN:  {w}")
+        for hf in r.handoff_files:
+            lines.append(f"      > HANDOFF: {hf}")
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.cli",
-        description="Brain Content Division — Engine A: Paid Commercial Auto-Clipper & Variant Generator",
+        description="Brain Content Division — Engine A + Scheduled Publishing & Outlier Research",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # ---- Subcommand 1: run (Engine A Stage A+B) ----
     run_p = sub.add_parser("run", help="Run the full auto-clipper & variant generator pipeline")
     run_p.add_argument("--input", required=True, help="Path to local .mp4 video or remote URL (yt-dlp)")
     run_p.add_argument("--campaign", required=True, help="Path to campaign JSON file (e.g. campaigns/streamer_split_2x5.json)")
@@ -85,6 +118,97 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--no-nice", action="store_true", help="Disable nice -n 19 wrapper on FFmpeg")
     run_p.add_argument("--deepseek-model", default="deepseek-chat", help="DeepSeek model name (default: deepseek-chat)")
     run_p.add_argument("--run-id", default=None, help="Optional explicit run ID")
+
+    # ---- Subcommand 2: publish (Goal 2 Part 1) ----
+    pub_p = sub.add_parser(
+        "publish",
+        help="Schedule or publish QA-passed videos from manifest.json via official APIs (defaults to --dry-run)",
+    )
+    pub_p.add_argument("--manifest", required=True, help="Path to output/<run_id>/manifest.json")
+    pub_p.add_argument(
+        "--platform",
+        required=True,
+        choices=["youtube", "instagram", "facebook", "tiktok"],
+        help="Target publishing platform",
+    )
+    pub_p.add_argument(
+        "--schedule-at",
+        default=None,
+        help="Optional future ISO-8601 UTC timestamp (e.g. 2026-12-25T15:00:00Z)",
+    )
+    pub_p.add_argument(
+        "--trial-reel",
+        action="store_true",
+        help="Enable Instagram Trial Reels (falls back to manual handoff packet if ineligible)",
+    )
+    pub_p.add_argument(
+        "--post-mode",
+        choices=["direct", "inbox"],
+        default="direct",
+        help="TikTok Content Posting API mode: direct (audited apps) or inbox (Drafts/Inbox)",
+    )
+    pub_p.add_argument(
+        "--media-base-url",
+        default=None,
+        help="Public HTTPS base URL where rendered videos are hosted (for Instagram Reels API)",
+    )
+    pub_p.add_argument(
+        "--db-path",
+        default=str(DEFAULT_DB_PATH),
+        help="SQLite WAL publication ledger path (default: data/content.db)",
+    )
+    pub_p.add_argument(
+        "--video-id",
+        action="append",
+        dest="video_ids",
+        default=None,
+        help="Optional specific video_id(s) from manifest to publish (repeatable)",
+    )
+    approval_grp = pub_p.add_mutually_exclusive_group()
+    approval_grp.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Validate QA, disclosures, and payloads without making live API calls (default)",
+    )
+    approval_grp.add_argument(
+        "--approve",
+        action="store_true",
+        default=False,
+        help="Explicitly approve live publishing API calls after QA & disclosure checks pass",
+    )
+
+    # ---- Subcommand 3: research (Goal 2 Part 2) ----
+    res_p = sub.add_parser(
+        "research",
+        help="YouTube Shorts outlier research engine & Reel Inbox reference importer",
+    )
+    res_sub = res_p.add_subparsers(dest="research_command", required=True)
+
+    out_p = res_sub.add_parser("outliers", help="Run YouTube Shorts account-normalized outlier tracker")
+    out_p.add_argument("--config", required=True, help="Path to research_configs/<niche>.json")
+    out_p.add_argument(
+        "--output-dir",
+        default="output/research",
+        help="Output directory for JSON and Markdown outlier reports (default: output/research)",
+    )
+    out_p.add_argument(
+        "--mock-api",
+        action="store_true",
+        help="Run offline with deterministic synthetic multi-channel data (no YOUTUBE_API_KEY needed)",
+    )
+
+    imp_p = res_sub.add_parser(
+        "import-reels",
+        help="Import locally exported Reel Inbox JSON/Markdown files as untrusted reference data",
+    )
+    imp_p.add_argument("--input", required=True, help="Path to local Reel Inbox .json or .md export")
+    imp_p.add_argument(
+        "--db-path",
+        default=str(DEFAULT_DB_PATH),
+        help="SQLite WAL database path (default: data/content.db)",
+    )
+
     return parser
 
 
@@ -121,6 +245,67 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run and not manifest.commercial_validation_gates.finished:
             return 2
         return 0
+
+    if args.command == "publish":
+        # Default to dry-run unless --approve is explicitly passed
+        effective_dry_run = not bool(args.approve)
+        report = publish_from_manifest(
+            manifest_path=Path(args.manifest),
+            platform=args.platform,
+            schedule_at=args.schedule_at,
+            approve=bool(args.approve),
+            dry_run=effective_dry_run,
+            trial_reel=bool(args.trial_reel),
+            post_mode=args.post_mode,
+            media_base_url=args.media_base_url,
+            video_ids=args.video_ids,
+            db_path=Path(args.db_path),
+        )
+        print(_format_publish_summary(report))
+        if report.failed_or_rejected_count > 0:
+            return 2
+        return 0
+
+    if args.command == "research":
+        if args.research_command == "outliers":
+            cfg = load_research_config(args.config)
+            report, json_path, md_path = run_outlier_research(
+                config=cfg,
+                output_dir=Path(args.output_dir),
+                mock_api=bool(args.mock_api),
+            )
+            print("=" * 72)
+            print(f"YOUTUBE SHORTS OUTLIER RESEARCH — {report.niche_name}")
+            print("=" * 72)
+            print(
+                f"Quota Used:     {report.quota.units_used} / {report.quota.daily_quota_cap} units "
+                f"({report.quota.units_remaining} remaining)"
+            )
+            print(f"Channels:       {len(report.channel_baselines)} | Outliers: {len(report.outliers)}")
+            print(f"JSON Report:    {json_path}")
+            print(f"Markdown:       {md_path}")
+            if report.outliers:
+                print("-" * 72)
+                for o in report.outliers[:5]:
+                    print(f"  #{o.rank} [{o.outlier_score:.2f}x] {o.channel_title}: {o.title} ({o.view_count:,} views)")
+            print("=" * 72)
+            return 0
+
+        if args.research_command == "import-reels":
+            summary = import_reel_inbox(
+                input_path=Path(args.input),
+                db_path=Path(args.db_path),
+            )
+            print("=" * 72)
+            print("REEL INBOX REFERENCE IMPORT COMPLETE")
+            print("=" * 72)
+            print(f"Input File:         {summary.input_path}")
+            print(f"Trust Label:        {summary.trust_label}")
+            print(f"Parsed Entries:     {summary.total_parsed}")
+            print(f"Inserted New:       {summary.inserted_new}")
+            print(f"Skipped Duplicates: {summary.skipped_duplicates}")
+            print("=" * 72)
+            return 0
 
     return 1
 

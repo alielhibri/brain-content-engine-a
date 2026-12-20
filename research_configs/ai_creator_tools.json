@@ -1,0 +1,21 @@
+{
+  "niche_name": "ai_creator_tools",
+  "shorts_per_channel": 30,
+  "max_short_duration_sec": 60,
+  "daily_quota_cap": 5000,
+  "min_outlier_score": 2.0,
+  "top_n": 25,
+  "age_decay_exponent": 0.65,
+  "channels": [
+    {"handle": "@Fireship", "label": "Fireship"},
+    {"handle": "@NetworkChuck", "label": "NetworkChuck"},
+    {"handle": "@MattWolfe", "label": "Matt Wolfe"},
+    {"handle": "@WesRoth", "label": "Wes Roth"},
+    {"handle": "@TwoMinutePapers", "label": "Two Minute Papers"},
+    {"handle": "@AIExplained-official", "label": "AI Explained"},
+    {"handle": "@TheAIGRID", "label": "TheAIGRID"},
+    {"handle": "@DavidOndrej", "label": "David Ondrej"},
+    {"handle": "@LiamOttley", "label": "Liam Ottley"},
+    {"handle": "@GregIsenberg", "label": "Greg Isenberg"}
+  ]
+}

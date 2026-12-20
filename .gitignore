@@ -8,6 +8,10 @@ dist/
 build/
 *.egg-info/
 output/
+data/
+credentials/
+.secrets/
+*.token.json
 .env
 *.tmp
 *.log
