@@ -80,22 +80,76 @@ def _load_pygame_font(pygame, size: int, bold: bool = True):
     return pygame.font.SysFont("dejavusans", size, bold=bold)
 
 
-def _draw_hook_card(pygame, surface, font_lg, font_sm, hook_text: str, subtitle_badge: str, accent_rgb: tuple[int, int, int]) -> None:
-    card_rect = pygame.Rect(60, 68, WIDTH - 120, 186)
+def _sanitize_text(text: str) -> str:
+    cleaned = "".join(ch if (ch.isprintable() and ch != "\x00") else " " for ch in text)
+    return " ".join(cleaned.split()).strip()
+
+
+def _truncate_pygame_line(font, text: str, max_width: int) -> str:
+    if font.size(text)[0] <= max_width:
+        return text
+    ellipsis = "..."
+    out = text
+    while len(out) > 1 and font.size(out.rstrip() + ellipsis)[0] > max_width:
+        out = out[:-1]
+    return out.rstrip() + ellipsis
+
+
+def _draw_hook_card(
+    pygame,
+    surface,
+    font_cache: dict[int, object],
+    font_sm,
+    hook_text: str,
+    subtitle_badge: str,
+    accent_rgb: tuple[int, int, int],
+) -> None:
+    card_rect = pygame.Rect(60, 68, WIDTH - 120, 192)
     pygame.draw.rect(surface, (16, 20, 34), card_rect, border_radius=26)
     pygame.draw.rect(surface, accent_rgb, card_rect, width=5, border_radius=26)
 
-    badge_surf = font_sm.render(subtitle_badge.upper(), True, (12, 16, 24))
-    badge_w = badge_surf.get_width() + 36
-    badge_rect = pygame.Rect((WIDTH - badge_w) // 2, 84, badge_w, 38)
+    clean_badge = _sanitize_text(subtitle_badge).upper() or "PHYSICS CHALLENGE"
+    badge_surf = font_sm.render(clean_badge, True, (12, 16, 24))
+    badge_w = min(card_rect.width - 40, badge_surf.get_width() + 36)
+    badge_rect = pygame.Rect((WIDTH - badge_w) // 2, 82, badge_w, 36)
     pygame.draw.rect(surface, accent_rgb, badge_rect, border_radius=14)
     surface.blit(badge_surf, badge_surf.get_rect(center=badge_rect.center))
 
-    lines = textwrap.wrap(hook_text.upper().strip(), width=26)[:2] or ["PHYSICS CHALLENGE"]
-    y0 = 152 if len(lines) == 2 else 178
+    clean_hook = _sanitize_text(hook_text).upper() or "PHYSICS CHALLENGE"
+    max_text_w = card_rect.width - 72
+    chosen_font = None
+    lines: list[str] = []
+    for size, wrap_w, max_lines in ((40, 26, 2), (34, 32, 2), (28, 38, 3), (24, 46, 3)):
+        fnt = font_cache.get(size)
+        if fnt is None:
+            fnt = _load_pygame_font(pygame, size)
+            font_cache[size] = fnt
+        cand = textwrap.wrap(clean_hook, width=wrap_w, break_long_words=True)
+        if cand and len(cand) <= max_lines and all(fnt.size(ln)[0] <= max_text_w for ln in cand):
+            chosen_font = fnt
+            lines = cand
+            break
+
+    if chosen_font is None:
+        chosen_font = font_cache.get(24) or _load_pygame_font(pygame, 24)
+        font_cache[24] = chosen_font
+        cand = textwrap.wrap(clean_hook, width=46, break_long_words=True)[:3]
+        if cand:
+            cand[-1] = _truncate_pygame_line(chosen_font, cand[-1], max_text_w)
+            lines = cand
+        else:
+            lines = ["PHYSICS CHALLENGE"]
+
+    if len(lines) == 1:
+        y0, step = 186, 0
+    elif len(lines) == 2:
+        y0, step = 160, 48
+    else:
+        y0, step = 148, 36
+
     for idx, line in enumerate(lines):
-        txt = font_lg.render(line, True, (248, 250, 255))
-        surface.blit(txt, txt.get_rect(center=(WIDTH // 2, y0 + idx * 50)))
+        txt = chosen_font.render(line, True, (248, 250, 255))
+        surface.blit(txt, txt.get_rect(center=(WIDTH // 2, y0 + idx * step)))
 
 
 def _synthesize_procedural_audio(
@@ -113,6 +167,15 @@ def _synthesize_procedural_audio(
     mix += 0.045 * pulse_env * np.sin(2.0 * np.pi * 110.0 * t_all)
 
     for ev in events:
+        if not (
+            math.isfinite(ev.time_sec)
+            and math.isfinite(ev.freq_hz)
+            and math.isfinite(ev.duration_sec)
+            and math.isfinite(ev.amplitude)
+        ):
+            continue
+        if ev.freq_hz <= 0.0 or ev.duration_sec <= 0.0 or ev.amplitude <= 0.0:
+            continue
         start_idx = int(ev.time_sec * SAMPLE_RATE)
         if start_idx < 0 or start_idx >= num_samples:
             continue
@@ -141,9 +204,16 @@ def _synthesize_procedural_audio(
             ) * env * ev.amplitude
         mix[start_idx : start_idx + ev_len] += wave_data
 
-    # Soft limiter to avoid clipping
+    # Guard against any non-finite values and apply soft limiter + 5ms edge fades
+    np.nan_to_num(mix, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     mix = np.tanh(mix * 1.15) * 0.88
-    pcm = (mix * 32767.0).astype(np.int16)
+    fade_len = min(int(0.005 * SAMPLE_RATE), num_samples // 4)
+    if fade_len > 1:
+        ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade_len, dtype=np.float64) / fade_len))
+        mix[:fade_len] *= ramp
+        mix[-fade_len:] *= ramp[::-1]
+
+    pcm = np.clip(np.round(mix * 32767.0), -32768, 32767).astype(np.int16)
     stereo = np.column_stack((pcm, pcm)).ravel()
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -191,6 +261,42 @@ def _open_ffmpeg_video_pipe(temp_video: Path, resources: ResourceConfig) -> subp
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
+def _close_ffmpeg_video_pipe(proc: subprocess.Popen, *, had_error: bool) -> None:
+    """Safely close FFmpeg stdin/stderr, reap child process, and avoid masking prior exceptions."""
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if had_error:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        return
+
+    stderr_text = ""
+    if proc.stderr is not None:
+        try:
+            stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"FFmpeg video pipe failed (exit {rc}): {stderr_text.strip()[-1000:]}")
+
+
 def _mux_video_and_audio(
     temp_video: Path,
     audio_wav: Path,
@@ -230,7 +336,7 @@ def _mux_video_and_audio(
     )
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"FFmpeg mux failed: {proc.stderr.strip()[:300]}")
+        raise RuntimeError(f"FFmpeg mux failed: {proc.stderr.strip()[-1000:]}")
 
 
 def _simulate_shrinking_ring_escape(
@@ -247,23 +353,25 @@ def _simulate_shrinking_ring_escape(
     pygame = _init_headless_pygame()
     rng = random.Random(seed)
     surface = pygame.Surface((WIDTH, HEIGHT))
-    font_lg = _load_pygame_font(pygame, 42)
-    font_sm = _load_pygame_font(pygame, 26)
-    font_hud = _load_pygame_font(pygame, 36)
-    font_payoff = _load_pygame_font(pygame, 54)
+    font_cache: dict[int, object] = {}
+    font_sm = _load_pygame_font(pygame, 24)
+    font_hud = _load_pygame_font(pygame, 34)
+    font_payoff = _load_pygame_font(pygame, 50)
 
     space = pymunk.Space()
     space.gravity = (0.0, 980.0)
 
-    cx, cy = WIDTH / 2.0, HEIGHT * 0.55
-    ring_radius = 400.0
+    cx, cy = WIDTH / 2.0, HEIGHT * 0.49
+    ring_radius = 390.0
     min_radius = 195.0
-    gap_rad = math.radians(52.0)
+    gap_rad = math.radians(44.0)
     num_arc_segs = 44
     angular_speed = 1.15 if seed % 2 == 0 else -1.15
 
     ring_body = pymunk.Body(body_type=pymunk.Body.KINEMATIC)
     ring_body.position = (cx, cy)
+    # Start gap at the top so the ball builds genuine bounces before escaping
+    ring_body.angle = -math.pi / 2.0
     space.add(ring_body)
 
     ring_shapes: list[pymunk.Segment] = []
@@ -348,6 +456,7 @@ def _simulate_shrinking_ring_escape(
 
     proc = _open_ffmpeg_video_pipe(temp_video, resources)
     assert proc.stdin is not None
+    had_error = False
     try:
         for frame_idx in range(total_frames):
             current_t = frame_idx * dt
@@ -370,12 +479,30 @@ def _simulate_shrinking_ring_escape(
                     pspd = rng.uniform(120, 480)
                     particles.append([bx, by, math.cos(ang) * pspd, math.sin(ang) * pspd, 1.0])
 
-            # Keep escaped ball bouncing gently inside viewport borders for visual payoff
+            # Keep escaped ball strictly inside visible safe viewport borders (never pinned off-screen)
             if escaped_at is not None:
-                if bx < 40 or bx > WIDTH - 40:
-                    ball_body.velocity = (-ball_body.velocity.x * 0.85, ball_body.velocity.y)
-                if by > HEIGHT - 60:
-                    ball_body.velocity = (ball_body.velocity.x * 0.9, -abs(ball_body.velocity.y) * 0.82)
+                min_x = ball_radius + 28.0
+                max_x = WIDTH - ball_radius - 28.0
+                min_y = 355.0 + ball_radius
+                max_y = 1365.0 - ball_radius
+                vx, vy = ball_body.velocity
+                clamped_x, clamped_y = bx, by
+                if clamped_x < min_x:
+                    clamped_x = min_x
+                    vx = max(180.0, abs(vx) * 0.88)
+                elif clamped_x > max_x:
+                    clamped_x = max_x
+                    vx = -max(180.0, abs(vx) * 0.88)
+                if clamped_y < min_y:
+                    clamped_y = min_y
+                    vy = abs(vy) * 0.85
+                elif clamped_y > max_y:
+                    clamped_y = max_y
+                    vy = -max(260.0, abs(vy) * 0.86)
+                if clamped_x != bx or clamped_y != by:
+                    ball_body.position = (clamped_x, clamped_y)
+                    ball_body.velocity = (vx, vy)
+                    bx, by = clamped_x, clamped_y
 
             trail.append((int(bx), int(by)))
             if len(trail) > 22:
@@ -384,7 +511,7 @@ def _simulate_shrinking_ring_escape(
             # ---- Render Frame ----
             surface.fill((11, 15, 28))
             # Subtle background concentric rings
-            for r_bg in (220, 340, 460):
+            for r_bg in (210, 325, 435):
                 pygame.draw.circle(surface, (20, 28, 48), (int(cx), int(cy)), r_bg, width=2)
 
             # Draw rotating neon ring segments
@@ -424,7 +551,7 @@ def _simulate_shrinking_ring_escape(
 
             # Top hook card
             _draw_hook_card(
-                pygame, surface, font_lg, font_sm,
+                pygame, surface, font_cache, font_sm,
                 hook_text=hook_text,
                 subtitle_badge="PHYSICS CHALLENGE",
                 accent_rgb=(0, 215, 255),
@@ -434,29 +561,28 @@ def _simulate_shrinking_ring_escape(
             rem = max(0.0, duration_sec - current_t)
             hud_text = f"BOUNCES: {bounces:02d}   |   TIME LEFT: {rem:04.1f}s"
             hud_surf = font_hud.render(hud_text, True, (220, 235, 255))
-            surface.blit(hud_surf, hud_surf.get_rect(center=(WIDTH // 2, 310)))
+            surface.blit(hud_surf, hud_surf.get_rect(center=(WIDTH // 2, 306)))
 
-            # Payoff banner in final seconds or upon escape
+            # Payoff banner positioned cleanly below ring and above TikTok/IG/Shorts bottom safe zone (y<=1520)
             if escaped_at is not None:
-                banner_rect = pygame.Rect(110, HEIGHT - 300, WIDTH - 220, 120)
+                banner_rect = pygame.Rect(95, 1390, WIDTH - 190, 115)
                 pygame.draw.rect(surface, (14, 42, 30), banner_rect, border_radius=24)
                 pygame.draw.rect(surface, (16, 220, 140), banner_rect, width=5, border_radius=24)
                 pay_txt = font_payoff.render(f"ESCAPED IN {escaped_at:.1f}s!", True, (140, 255, 200))
                 surface.blit(pay_txt, pay_txt.get_rect(center=banner_rect.center))
             elif rem <= 2.5:
-                banner_rect = pygame.Rect(110, HEIGHT - 300, WIDTH - 220, 120)
+                banner_rect = pygame.Rect(95, 1390, WIDTH - 190, 115)
                 pygame.draw.rect(surface, (46, 16, 26), banner_rect, border_radius=24)
                 pygame.draw.rect(surface, (255, 75, 110), banner_rect, width=5, border_radius=24)
                 pay_txt = font_payoff.render(f"TRAPPED! {bounces} BOUNCES", True, (255, 195, 210))
                 surface.blit(pay_txt, pay_txt.get_rect(center=banner_rect.center))
 
             proc.stdin.write(pygame.image.tobytes(surface, "RGB"))
+    except BaseException:
+        had_error = True
+        raise
     finally:
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"FFmpeg video pipe failed (exit {rc}): {stderr[:300]}")
+        _close_ffmpeg_video_pipe(proc, had_error=had_error)
 
     outcome = f"Escaped at {escaped_at:.1f}s after {bounces} bounces" if escaped_at else f"Stayed trapped ({bounces} bounces)"
     return events, outcome
@@ -476,19 +602,24 @@ def _simulate_marble_survival_race(
     pygame = _init_headless_pygame()
     rng = random.Random(seed)
     surface = pygame.Surface((WIDTH, HEIGHT))
-    font_lg = _load_pygame_font(pygame, 42)
+    font_cache: dict[int, object] = {}
     font_sm = _load_pygame_font(pygame, 24)
-    font_hud = _load_pygame_font(pygame, 30)
-    font_payoff = _load_pygame_font(pygame, 52)
+    font_hud_lg = _load_pygame_font(pygame, 26)
+    font_hud_sm = _load_pygame_font(pygame, 22)
+    font_payoff = _load_pygame_font(pygame, 50)
 
     space = pymunk.Space()
-    space.gravity = (0.0, 520.0)
+    space.gravity = (0.0, 480.0)
 
-    # Outer walls
+    arena_top = 324
+    arena_bottom = 1370
+    finish_y = 1285.0
+
+    # Outer walls (kept cleanly above winner banner & platform bottom safe margin)
     wall_segments = [
-        ((55, 320), (55, 1820)),
-        ((WIDTH - 55, 320), (WIDTH - 55, 1820)),
-        ((55, 1820), (WIDTH - 55, 1820)),
+        ((55, arena_top), (55, arena_bottom)),
+        ((WIDTH - 55, arena_top), (WIDTH - 55, arena_bottom)),
+        ((55, arena_bottom), (WIDTH - 55, arena_bottom)),
     ]
     for a, b in wall_segments:
         s = pymunk.Segment(space.static_body, a, b, 10.0)
@@ -497,9 +628,9 @@ def _simulate_marble_survival_race(
         s.collision_type = 2
         space.add(s)
 
-    # Plinko peg rows
+    # Plinko peg rows (6 staggered rows inside arena)
     pegs: list[tuple[int, int]] = []
-    for row_idx, y_pos in enumerate(range(470, 1520, 145)):
+    for row_idx, y_pos in enumerate(range(445, 1200, 145)):
         cols = 6 if row_idx % 2 == 0 else 5
         margin_x = 165 if cols == 6 else 235
         spacing = (WIDTH - 2 * margin_x) / max(1, cols - 1)
@@ -512,14 +643,14 @@ def _simulate_marble_survival_race(
             pin.collision_type = 2
             space.add(pin)
 
-    # Rotating obstacle spinners
+    # Rotating obstacle spinners positioned between peg rows
     spinners: list[tuple[pymunk.Body, pymunk.Segment, float]] = []
     spinner_specs = [
-        (330, 745, 130, 1.8),
-        (750, 745, 130, -1.8),
-        (540, 1040, 175, 1.5),
-        (340, 1340, 135, -2.0),
-        (740, 1340, 135, 2.0),
+        (320, 662, 110, 1.8),
+        (760, 662, 110, -1.8),
+        (540, 808, 140, 1.5),
+        (330, 1098, 110, -2.0),
+        (750, 1098, 110, 2.0),
     ]
     for sx, sy, half_len, omega in spinner_specs:
         sb = pymunk.Body(body_type=pymunk.Body.KINEMATIC)
@@ -544,7 +675,7 @@ def _simulate_marble_survival_race(
     marbles: list[dict] = []
     for i, (name, rgb) in enumerate(marble_specs):
         mb = pymunk.Body(1.0, pymunk.moment_for_circle(1.0, 0, 24.0))
-        mb.position = (190 + i * 140 + rng.uniform(-12, 12), 365 + rng.uniform(-10, 10))
+        mb.position = (190 + i * 140 + rng.uniform(-12, 12), 362 + rng.uniform(-8, 8))
         mb.velocity = (rng.uniform(-45, 45), rng.uniform(10, 50))
         ms = pymunk.Circle(mb, 24.0)
         ms.elasticity = 0.88
@@ -553,7 +684,6 @@ def _simulate_marble_survival_race(
         space.add(mb, ms)
         marbles.append({"name": name, "rgb": rgb, "body": mb, "finished_at": None, "trail": []})
 
-    finish_y = 1715.0
     events: list[SoundEvent] = []
     current_t = 0.0
     last_ping_t = -1.0
@@ -581,6 +711,7 @@ def _simulate_marble_survival_race(
 
     proc = _open_ffmpeg_video_pipe(temp_video, resources)
     assert proc.stdin is not None
+    had_error = False
     try:
         for frame_idx in range(total_frames):
             current_t = frame_idx * dt
@@ -623,7 +754,13 @@ def _simulate_marble_survival_race(
             # ---- Render Frame ----
             surface.fill((13, 16, 30))
             # Course arena border
-            pygame.draw.rect(surface, (28, 36, 62), pygame.Rect(55, 320, WIDTH - 110, 1500), width=4, border_radius=18)
+            pygame.draw.rect(
+                surface,
+                (28, 36, 62),
+                pygame.Rect(55, arena_top, WIDTH - 110, arena_bottom - arena_top),
+                width=4,
+                border_radius=18,
+            )
 
             # Finish line checkered strip
             for sq_i, x_sq in enumerate(range(60, WIDTH - 70, 32)):
@@ -661,38 +798,35 @@ def _simulate_marble_survival_race(
 
             # Top hook card
             _draw_hook_card(
-                pygame, surface, font_lg, font_sm,
+                pygame, surface, font_cache, font_sm,
                 hook_text=hook_text,
                 subtitle_badge="MARBLE SURVIVAL RACE",
                 accent_rgb=(255, 196, 0),
             )
 
-            # Live leader HUD strip
-            hud_bar = pygame.Rect(60, 266, WIDTH - 120, 44)
+            # Live leader HUD strip (auto-fitted cleanly inside bar with padding)
+            hud_bar = pygame.Rect(60, 270, WIDTH - 120, 44)
             pygame.draw.rect(surface, (20, 26, 44), hud_bar, border_radius=12)
-            lead_txt = font_hud.render(
-                f"LEADER: {leader['name']}   |   2ND: {ranked[1]['name']}   |   3RD: {ranked[2]['name']}",
-                True,
-                leader["rgb"],
-            )
+            hud_str = f"LEADER: {leader['name']}  |  2ND: {ranked[1]['name']}  |  3RD: {ranked[2]['name']}"
+            hud_font = font_hud_lg if font_hud_lg.size(hud_str)[0] <= hud_bar.width - 40 else font_hud_sm
+            lead_txt = hud_font.render(hud_str, True, leader["rgb"])
             surface.blit(lead_txt, lead_txt.get_rect(center=hud_bar.center))
 
-            # Winner reveal banner
+            # Winner reveal banner cleanly below finish chute & arena, strictly above platform bottom safe zone (y<=1520)
             if winner_name is not None or current_t >= duration_sec - 2.0:
                 win_label = winner_name or leader["name"]
-                banner_rect = pygame.Rect(95, HEIGHT - 280, WIDTH - 190, 125)
+                banner_rect = pygame.Rect(95, 1390, WIDTH - 190, 115)
                 pygame.draw.rect(surface, (16, 22, 40), banner_rect, border_radius=24)
                 pygame.draw.rect(surface, leader["rgb"], banner_rect, width=6, border_radius=24)
                 w_txt = font_payoff.render(f"WINNER: {win_label}!", True, leader["rgb"])
                 surface.blit(w_txt, w_txt.get_rect(center=banner_rect.center))
 
             proc.stdin.write(pygame.image.tobytes(surface, "RGB"))
+    except BaseException:
+        had_error = True
+        raise
     finally:
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"FFmpeg video pipe failed (exit {rc}): {stderr[:300]}")
+        _close_ffmpeg_video_pipe(proc, had_error=had_error)
 
     final_winner = winner_name or ranked[0]["name"]
     return events, f"Winner: {final_winner}"
@@ -710,7 +844,30 @@ def generate_physics_video(
     run_id: str | None = None,
 ) -> tuple[RunManifest, Path]:
     """Generate a deterministic 1080x1920 2D physics challenge video ($0 AI tokens), run QA, and write manifest.json."""
+    if not math.isfinite(duration_sec) or duration_sec < 5.0 or duration_sec > 180.0:
+        raise ValueError(
+            f"duration_sec must be between 5.0 and 180.0 seconds (got {duration_sec})."
+        )
+    if physics_format not in ("shrinking_ring_escape", "marble_survival_race"):
+        raise ValueError(f"Unsupported physics format: {physics_format}")
+
     res_cfg = resources or ResourceConfig()
+    # Validate CampaignConfig bounds up front so invalid parameters fail before rendering
+    max_bound = max(10.0, min(180.0, duration_sec + 2.0))
+    min_bound = max(5.0, min(max_bound - 1.0, duration_sec - 2.0))
+    campaign = CampaignConfig(
+        campaign_name=f"engine_c_{physics_format}",
+        platform=platform,
+        min_clip_duration_sec=min_bound,
+        max_clip_duration_sec=max_bound,
+        framing_mode=FramingMode.PODCAST_CENTER,
+        num_clips=1,
+        variants_per_clip=1,
+        required_hashtags=["#physics", "#satisfying", "#shorts"],
+        required_disclosures=[],
+        resources=res_cfg,
+    )
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     resolved_run_id = run_id or f"{ts}_physics_{physics_format}_s{seed}_{uuid4().hex[:6]}"
 
@@ -725,7 +882,7 @@ def generate_physics_video(
         if physics_format == "shrinking_ring_escape"
         else "Which marble survives the obstacle race?"
     )
-    resolved_hook = (hook_text or default_hook).strip()
+    resolved_hook = _sanitize_text(hook_text or default_hook) or default_hook
 
     video_id = f"{physics_format}_seed{seed}"
     temp_video = work_dir / f"{video_id}_video_only.mp4"
@@ -733,45 +890,35 @@ def generate_physics_video(
     output_mp4 = videos_dir / f"{video_id}.mp4"
 
     t0 = time.perf_counter()
-    if physics_format == "shrinking_ring_escape":
-        events, outcome = _simulate_shrinking_ring_escape(
-            seed=seed,
-            duration_sec=duration_sec,
-            hook_text=resolved_hook,
-            temp_video=temp_video,
-            resources=res_cfg,
-        )
-    elif physics_format == "marble_survival_race":
-        events, outcome = _simulate_marble_survival_race(
-            seed=seed,
-            duration_sec=duration_sec,
-            hook_text=resolved_hook,
-            temp_video=temp_video,
-            resources=res_cfg,
-        )
-    else:
-        raise ValueError(f"Unsupported physics format: {physics_format}")
+    try:
+        if physics_format == "shrinking_ring_escape":
+            events, outcome = _simulate_shrinking_ring_escape(
+                seed=seed,
+                duration_sec=duration_sec,
+                hook_text=resolved_hook,
+                temp_video=temp_video,
+                resources=res_cfg,
+            )
+        else:
+            events, outcome = _simulate_marble_survival_race(
+                seed=seed,
+                duration_sec=duration_sec,
+                hook_text=resolved_hook,
+                temp_video=temp_video,
+                resources=res_cfg,
+            )
 
-    _synthesize_procedural_audio(events, duration_sec, audio_wav)
-    _mux_video_and_audio(temp_video, audio_wav, output_mp4, duration_sec, res_cfg)
+        _synthesize_procedural_audio(events, duration_sec, audio_wav)
+        _mux_video_and_audio(temp_video, audio_wav, output_mp4, duration_sec, res_cfg)
+    except BaseException:
+        # Never leave partial/corrupted outputs behind on error
+        output_mp4.unlink(missing_ok=True)
+        audio_wav.unlink(missing_ok=True)
+        raise
+    finally:
+        temp_video.unlink(missing_ok=True)
+
     elapsed = round(time.perf_counter() - t0, 3)
-
-    # Clean up intermediate video-only file
-    if temp_video.exists():
-        temp_video.unlink()
-
-    campaign = CampaignConfig(
-        campaign_name=f"engine_c_{physics_format}",
-        platform=platform,
-        min_clip_duration_sec=max(5.0, duration_sec - 2.0),
-        max_clip_duration_sec=min(180.0, duration_sec + 2.0),
-        framing_mode=FramingMode.PODCAST_CENTER,
-        num_clips=1,
-        variants_per_clip=1,
-        required_hashtags=["#physics", "#satisfying", "#shorts"],
-        required_disclosures=[],
-        resources=res_cfg,
-    )
 
     qa_res = run_qa_checks(output_mp4, campaign)
     file_size = output_mp4.stat().st_size if output_mp4.exists() else 0

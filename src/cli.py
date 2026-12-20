@@ -30,9 +30,22 @@ def _format_summary(manifest: RunManifest, manifest_path: Path) -> str:
     cl = manifest.cost_ledger
     gates = manifest.commercial_validation_gates
 
+    if manifest.renderer_name.startswith("engine_b_"):
+        banner_title = "BRAIN CONTENT DIVISION — ENGINE B (SCRIPT-TO-SHORT) RUN SUMMARY"
+    elif manifest.renderer_name.startswith("engine_c_"):
+        banner_title = "BRAIN CONTENT DIVISION — ENGINE C (2D PHYSICS) RUN SUMMARY"
+    else:
+        banner_title = "BRAIN CONTENT DIVISION — ENGINE A (STAGE A+B) RUN SUMMARY"
+
+    tts_part = (
+        f" | tts=${cl.tts_cost_usd:.6f} ({cl.tts_char_count} chars)"
+        if cl.tts_provider
+        else ""
+    )
+
     lines = [
         "=" * 72,
-        "BRAIN CONTENT DIVISION — ENGINE A (STAGE A+B) RUN SUMMARY",
+        banner_title,
         "=" * 72,
         f"Run ID:            {manifest.run_id}",
         f"Campaign:          {manifest.campaign['campaign_name']} ({manifest.campaign['platform']})",
@@ -41,14 +54,15 @@ def _format_summary(manifest: RunManifest, manifest_path: Path) -> str:
         f"Transcript Source: {manifest.transcript_source}",
         f"Renderer:          {manifest.renderer_name}",
         f"LLM Provider:      {cl.llm_provider} ({cl.llm_model})",
+        *( [f"TTS Provider:      {cl.tts_provider}"] if cl.tts_provider else [] ),
         "-" * 72,
         f"Videos Rendered:   {vs.total_rendered_videos} / {vs.total_expected_videos}",
         f"QA Passed:         {vs.total_qa_passed} / {vs.total_rendered_videos}",
         f"Render Time:       total={cl.total_render_duration_sec:.2f}s | avg={cl.avg_render_duration_sec:.2f}s/video",
         "-" * 72,
         f"Tokens:            in={cl.input_tokens} | out={cl.output_tokens} | cached={cl.cached_tokens} | total={cl.total_tokens}",
-        f"Cost Ledger (USD): llm=${cl.llm_cost_usd:.6f} | transcribe=${cl.transcription_cost_usd:.6f} | "
-        f"total=${cl.total_cost_usd:.6f} | per_video=${cl.cost_per_video_usd:.6f}",
+        f"Cost Ledger (USD): llm=${cl.llm_cost_usd:.6f} | transcribe=${cl.transcription_cost_usd:.6f}"
+        f"{tts_part} | total=${cl.total_cost_usd:.6f} | per_video=${cl.cost_per_video_usd:.6f}",
         "-" * 72,
         "Commercial Validation Gates:",
         f"  [1] finished:            {gates.finished}",
