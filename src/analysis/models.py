@@ -28,6 +28,7 @@ class VideoManifestEntry(BaseModel):
     audio_stream_title: str = ""
     local_video_path: str = ""
     local_subtitle_path: str = ""
+    local_poster_path: str = ""
     download_status: Literal["downloaded", "local", "blocked_bot_check", "error", "skipped"] = "skipped"
     error_message: str = ""
 
@@ -264,6 +265,7 @@ class VisualInspectionNotes(BaseModel):
     """Structured record of manual visual inspection and cross-verification."""
 
     status: Literal["pending_manual_visual_inspection", "completed"] = "pending_manual_visual_inspection"
+    inspection_scope: str = ""
     inspected_at_utc: str = ""
     inspected_videos: list[str] = Field(default_factory=list)
     inspected_files: list[str] = Field(default_factory=list)

@@ -397,3 +397,82 @@ def analyze_video_audio_script(
             metrics.ending_style = "punchline_cut"
 
     return metrics
+
+
+def analyze_vtt_only_transcript(
+    subtitle_path: Path | None,
+    *,
+    video_id: str,
+    duration_sec: float,
+    audio_language_tag: str = "unknown",
+) -> AudioScriptMetrics:
+    """Compute transcript-only pacing metrics from sidecar .vtt/.srt when audio stream is unavailable.
+
+    Leaves has_audio=False and all waveform/LUFS/true-peak/silence fields strictly None/0.
+    """
+    metrics = AudioScriptMetrics(
+        video_id=video_id,
+        duration_sec=round(duration_sec, 3),
+        has_audio=False,
+        audio_language_tag=audio_language_tag,
+        detected_language=audio_language_tag if audio_language_tag not in {"und", "unknown", "none"} else "unknown",
+        ending_style="no_audio",
+    )
+    if subtitle_path is None or not subtitle_path.exists():
+        return metrics
+
+    try:
+        tr = parse_srt_or_vtt(
+            subtitle_path,
+            duration_sec=max(0.5, duration_sec if duration_sec > 0 else 1.0),
+            source="sidecar_subtitles",
+        )
+    except Exception:
+        return metrics
+
+    words = tr.words
+    if not words:
+        return metrics
+
+    eff_dur = duration_sec if duration_sec > 0 else max(0.5, words[-1].end)
+    metrics.duration_sec = round(eff_dur, 3)
+    metrics.transcript_source = "sidecar_subtitles"
+    if metrics.detected_language == "unknown":
+        metrics.detected_language = tr.language
+    metrics.word_count = len(words)
+    metrics.words_per_second = round(len(words) / eff_dur, 3)
+    metrics.words_per_minute = round((len(words) / eff_dur) * 60.0, 1)
+
+    speech_span = max(0.1, words[-1].end - words[0].start)
+    metrics.active_speaking_wps = round(len(words) / speech_span, 3)
+    metrics.time_to_first_word_sec = round(words[0].start, 3)
+    metrics.dead_tail_sec = round(max(0.0, eff_dur - words[-1].end), 3)
+
+    open_words = [w for w in words if w.start < 3.0]
+    metrics.opening_3s_word_count = len(open_words)
+    open_dur = min(3.0, max(0.5, eff_dur))
+    metrics.opening_3s_wps = round(len(open_words) / open_dur, 3)
+
+    pauses = [
+        round(words[i].start - words[i - 1].end, 3)
+        for i in range(1, len(words))
+        if (words[i].start - words[i - 1].end) >= 0.35
+    ]
+    metrics.speech_pause_count = len(pauses)
+    metrics.speech_pause_median_sec = round(float(np.median(pauses)), 3) if pauses else None
+    metrics.speech_pause_max_sec = round(max(pauses), 3) if pauses else 0.0
+
+    full_text = tr.full_text() or " ".join(w.word for w in words)
+    hook_words = [w.word for w in words if w.start <= 3.5]
+    metrics.hook_text = " ".join(hook_words).strip()[:220]
+    metrics.full_transcript_preview = full_text[:500]
+    metrics.opening_pattern_tags = _detect_opening_pattern_tags(metrics.hook_text)
+
+    raw_sents = [s.strip() for s in _SENT_SPLIT_RE.split(full_text) if s.strip()]
+    sent_lens = [len(s.split()) for s in raw_sents if s.split()]
+    if sent_lens:
+        metrics.sentence_count = len(sent_lens)
+        metrics.sentence_length_median_words = round(float(np.median(sent_lens)), 2)
+        metrics.sentence_length_mean_words = round(float(np.mean(sent_lens)), 2)
+    return metrics
+

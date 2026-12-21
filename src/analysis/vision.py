@@ -377,6 +377,31 @@ def _build_shot_intervals(
             continue
         shot_dur = shot_len / fps
         bounded_both = (shot_start in cut_frame_set) and (shot_end in cut_frame_set)
+        eff_shot_start = shot_start + 1 if shot_start in cut_frame_set else max(1, shot_start)
+
+        # Compute whole-shot cumulative zoom so slow 10s zooms (e.g. 1.0x -> 1.15x)
+        # are not missed by the 1.75s sub-interval threshold.
+        shot_anchors = [
+            a for a in anchor_segments if a.end_frame > eff_shot_start and a.start_frame < shot_end
+        ]
+        shot_zoom = 1.0
+        if shot_anchors:
+            s_log = 0.0
+            for a in shot_anchors:
+                ov_lo = max(a.start_frame, eff_shot_start)
+                ov_hi = min(a.end_frame, shot_end)
+                frac = (ov_hi - ov_lo) / float(max(1, a.end_frame - a.start_frame))
+                s_log += math.log(max(0.5, min(2.0, a.scale))) * frac
+            shot_zoom = math.exp(s_log)
+        if shot_end > eff_shot_start:
+            raw_shot_sc = float(np.prod(np.clip(frame_scale[eff_shot_start:shot_end], 0.85, 1.18)))
+            if abs(raw_shot_sc - 1.0) > abs(shot_zoom - 1.0):
+                shot_zoom = raw_shot_sc
+        shot_zoom_rate = abs(shot_zoom - 1.0) / max(shot_dur, 1e-3)
+        shot_zoom_dir = 1 if shot_zoom >= 1.0 else -1
+        shot_has_slow_zoom = (
+            abs(shot_zoom - 1.0) >= 0.045 and shot_zoom_rate >= 0.010 and shot_dur >= 2.0
+        )
 
         # Keep shots <= 2.5s intact; subdivide longer shots into ~1.75s intervals
         sub_ranges: list[tuple[int, int]] = []
@@ -472,10 +497,19 @@ def _build_shot_intervals(
                     has_fast_punch = True
 
             # Classification order
+            iv_zoom_dir = 1 if zoom_prod >= 1.0 else -1
+            is_gradual_zoom = (
+                abs(zoom_prod - 1.0) >= 0.035 and zoom_rate >= 0.015 and dur >= 0.7
+            ) or (
+                shot_has_slow_zoom
+                and iv_zoom_dir == shot_zoom_dir
+                and abs(zoom_prod - 1.0) >= 0.012
+                and zoom_rate >= 0.008
+            )
             if has_fast_punch or (abs(zoom_prod - 1.0) >= 0.06 and zoom_rate >= 0.12):
                 m_class = "zoom_punch"
                 zoom_punch_count += 1
-            elif abs(zoom_prod - 1.0) >= 0.04 and zoom_rate >= 0.015 and dur >= 0.7:
+            elif is_gradual_zoom:
                 m_class = "gradual_zoom"
                 gradual_zoom_count += 1
             elif (
@@ -539,19 +573,33 @@ def _zone_slices(w: int, h: int) -> dict[str, tuple[slice, slice]]:
     }
 
 
-def _detect_split_screen_seam(work_gray: np.ndarray) -> float | None:
-    """Detect a crisp persistent horizontal divider across >=65% width in y in [0.35, 0.65]."""
+def _detect_split_screen_seam(work_bgr: np.ndarray, work_gray: np.ndarray) -> float | None:
+    """Detect a crisp horizontal divider across >=65% width in y in [0.35, 0.65] with real cross-seam color shift."""
     h, w = work_gray.shape[:2]
     y0, y1 = int(h * 0.35), int(h * 0.65)
-    if y1 <= y0 + 2:
+    if y1 <= y0 + 2 or h < 40:
         return None
     sobel_y = np.abs(cv2.Sobel(work_gray, cv2.CV_32F, 0, 1, ksize=3))
     band = sobel_y[y0:y1, :]
     row_active = np.mean(band >= 45.0, axis=1)
-    best_rel = int(np.argmax(row_active))
-    if float(row_active[best_rel]) >= 0.65:
-        return (y0 + best_rel) / float(h)
-    return None
+    cand_rels = np.where(row_active >= 0.65)[0]
+    if cand_rels.size == 0:
+        return None
+
+    bgr_f = work_bgr.astype(np.float32)
+    best_y: int | None = None
+    best_diff = 0.0
+    for rel in cand_rels:
+        yy = y0 + int(rel)
+        if yy < 16 or yy + 16 >= h:
+            continue
+        above = np.mean(bgr_f[yy - 14 : yy - 4, :, :], axis=(0, 1))
+        below = np.mean(bgr_f[yy + 4 : yy + 14, :, :], axis=(0, 1))
+        color_diff = float(np.mean(np.abs(above - below)))
+        if color_diff >= 22.0 and color_diff > best_diff:
+            best_diff = color_diff
+            best_y = yy
+    return (best_y / float(h)) if best_y is not None else None
 
 
 def _compute_caption_and_banner_metrics(
@@ -1000,7 +1048,7 @@ def analyze_video_vision(
                         }
                     )
 
-                seam = _detect_split_screen_seam(work_gray)
+                seam = _detect_split_screen_seam(work_bgr, work_gray)
                 if seam is not None:
                     split_seam_hits.append(seam)
 
@@ -1012,11 +1060,17 @@ def analyze_video_vision(
                 local_contrast = cv2.subtract(local_max, local_min)
                 stroke_mask = (grad >= 45) & (local_contrast >= 110)
 
-                row_bins = cv2.resize(stroke_mask.astype(np.float32), (1, 64), interpolation=cv2.INTER_AREA).flatten()
+                # Restrict row profiles to the central 60% column band so corner HUD/chat boxes
+                # never trigger false centered caption bands or false top hook banners.
+                cx0_cap = int(work_w * 0.20)
+                cx1_cap = max(cx0_cap + 1, int(work_w * 0.80))
+                stroke_center = stroke_mask[:, cx0_cap:cx1_cap].astype(np.float32)
+                row_bins = cv2.resize(stroke_center, (1, 64), interpolation=cv2.INTER_AREA).flatten()
                 row_stroke_samples.append(row_bins)
                 if prev_stroke_mask is not None:
                     turn_mask = np.logical_xor(stroke_mask, prev_stroke_mask).astype(np.float32)
-                    r_turn = cv2.resize(turn_mask, (1, 64), interpolation=cv2.INTER_AREA).flatten()
+                    turn_center = turn_mask[:, cx0_cap:cx1_cap]
+                    r_turn = cv2.resize(turn_center, (1, 64), interpolation=cv2.INTER_AREA).flatten()
                     c_turn = cv2.resize(turn_mask[int(work_h * 0.32) : int(work_h * 0.92), :], (32, 1), interpolation=cv2.INTER_AREA).flatten()
                     row_turnover_samples.append(r_turn)
                     col_turnover_samples.append(c_turn)

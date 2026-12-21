@@ -1,0 +1,111 @@
+{
+  "status": "completed",
+  "inspection_scope": "public_poster_thumbnails_11_videos_and_synthetic_1080p_benchmark_mp4_blocked_403",
+  "inspected_at_utc": "2026-12-21T11:16:00+00:00",
+  "inspected_videos": [
+    "eUFkorW-1kk",
+    "9wXnmr7UCZk",
+    "ZSUFoSfCAYI",
+    "MQFyJ1dRPxk",
+    "fTOI-lz3kTQ",
+    "6uz7QU-vFEA",
+    "QFvxSBE7gMI",
+    "GS4wyEBocDs",
+    "C1vPpXxLnuE",
+    "--gr-GKiEqM",
+    "HaFKjBM4kzE"
+  ],
+  "inspected_files": [
+    "analysis/clippingmaniaa/contact_sheets/poster_overview.png",
+    "reference_datasets/clippingmaniaa/posters/eUFkorW-1kk.jpg",
+    "reference_datasets/clippingmaniaa/posters/9wXnmr7UCZk.jpg",
+    "reference_datasets/clippingmaniaa/posters/ZSUFoSfCAYI.jpg",
+    "reference_datasets/clippingmaniaa/posters/MQFyJ1dRPxk.jpg",
+    "reference_datasets/clippingmaniaa/posters/fTOI-lz3kTQ.jpg",
+    "reference_datasets/clippingmaniaa/posters/6uz7QU-vFEA.jpg",
+    "reference_datasets/clippingmaniaa/posters/QFvxSBE7gMI.jpg",
+    "reference_datasets/clippingmaniaa/posters/GS4wyEBocDs.jpg",
+    "reference_datasets/clippingmaniaa/posters/C1vPpXxLnuE.jpg",
+    "reference_datasets/clippingmaniaa/posters/--gr-GKiEqM.jpg",
+    "reference_datasets/clippingmaniaa/posters/HaFKjBM4kzE.jpg",
+    "reference_datasets/synthetic_validation_cache/visuals/synth_pop_01/contact_sheet.png",
+    "reference_datasets/synthetic_validation_cache/visuals/synth_pop_03/contact_sheet.png",
+    "reference_datasets/synthetic_validation_cache/visuals/synth_pop_04/contact_sheet.png",
+    "reference_datasets/synthetic_validation_cache/visuals/synth_pop_01/caption_crop.png",
+    "reference_datasets/synthetic_validation_cache/visuals/synth_pop_01/cut_before.png",
+    "reference_datasets/synthetic_validation_cache/visuals/synth_pop_01/cut_after.png"
+  ],
+  "confirmed_findings": [
+    "Zero of 20 @clippingmaniaa/shorts MP4 video streams could be downloaded from this cloud VM IP because googlevideo.com returned HTTP Error 403 Forbidden even with standard yt-dlp-ejs 0.9.0 and node runtime enabled. No anti-bot bypass was attempted.",
+    "Real @clippingmaniaa metadata (20/20: 15 popular + 5 recent), original .en-orig.vtt captions (18/20), and 1080x1920 public poster frames (20/20) were collected cleanly.",
+    "On 20/20 @clippingmaniaa posters (overview + 11 full-resolution frames inspected directly), ZERO videos show a rounded top Pillow hook banner card; every inspected clip starts full-frame with burned-in captions immediately visible.",
+    "Across 11 inspected full-res posters, captions are predominantly 1-word bold yellow uppercase (with thick black outline/drop shadow) centered vertically around y=48%-61% (e.g., \"I\", \"LOOK\", \"WATCH\", \"WHAT\", \"THEY\", \"WHY\", \"YO\", \"CR7!\"), with occasional stylized pink/white SFX tags (*SHAVING CREAM*, *RIDING*, *PULLS OUT PIGEON*).",
+    "All 3 recent reaction Shorts inspected in full-res (QFvxSBE7gMI, GS4wyEBocDs, C1vPpXxLnuE) use stacked 50/50 vertical split-screen with the single caption word placed directly on the center seam (~y=49%-52%). Popular single-subject clips (eUFkorW-1kk, ZSUFoSfCAYI, MQFyJ1dRPxk, fTOI-lz3kTQ) use full-frame vertical crops or blurred-bg letterbox (9wXnmr7UCZk, 6uz7QU-vFEA).",
+    "Real Twitch chat overlay is directly visible in the top-right corner of MQFyJ1dRPxk (7.8M views, approx x=62%-100%, y=0%-33%), confirming the need for optional top-right chat masking/cropping.",
+    "Synthetic 6-video 1080x1920 ground-truth benchmark (2,280 native frames including 600 frames on 60fps clip) passed cut detection (exact 2.0/4.5/7.0/9.5s and 3.5s and 7.0s), 60fps smooth pan (24.01 px/s vs 24.0 GT, 100% smooth_pan_track), gradual zoom (1.1455x vs 1.15x GT, 100% gradual_zoom), zoom punch (17.3% share), HUD corners (top_right and bottom_right), caption centers (within 0.01 of GT), LUFS (-14.0 to -20.0 exact), silence gaps (0.40s/0.80s/1.50s exact), dead tail (1.216s vs 1.20s GT), and faster-whisper CPU int8 execution without PyAV errors."
+  ],
+  "contradictions_and_corrections": [
+    {
+      "area": "Top hook banner card (Engine A assumption vs @clippingmaniaa posters)",
+      "automated": "n/a on @clippingmaniaa MP4 (blocked by HTTP 403); Engine A renders a 3.0s dark rounded banner at y=7.6%-21.1%",
+      "visual": "0 of 20 @clippingmaniaa public poster frames display a top hook banner card; hooks open directly on reaction faces/action with title carried by the platform title and 1-word captions",
+      "action": "Make top hook banner optional/disabled by default for @clippingmaniaa-style clipping campaigns in CampaignConfig + FFmpegRenderer (re-verify over full MP4 on residential IP)"
+    },
+    {
+      "area": "Caption chunk size and vertical placement (Engine A vs @clippingmaniaa posters)",
+      "automated": "n/a on @clippingmaniaa MP4 (blocked by HTTP 403); Engine A uses 2-3 words white+gold at lower-third y=74.5%-79.2% (MarginV=400px)",
+      "visual": "Inspected @clippingmaniaa posters show mostly 1-word bold yellow uppercase (or short 2-3 word action tag) near vertical center y=48%-61%, sitting directly on the horizontal seam in 50/50 split-screens",
+      "action": "Add a 1-word center-yellow preset (Alignment=5 / MarginV~900px, max_words=1, primary yellow &H0000E5FF&, thick black outline) to src/subtitles.py"
+    },
+    {
+      "area": "Slow 10s gradual zoom detector (synthetic benchmark cross-verification)",
+      "automated": "Initial run missed synth_pop_03 1.0x->1.15x over 10s (reported dom=static, max_zoom=1.0252) because 1.75s sub-intervals fell below the 4% single-interval threshold",
+      "visual": "Contact sheet synth_pop_03 clearly showed progressive frame-scale zoom across 0s..8s",
+      "action": "Added whole-shot cumulative zoom check in src/analysis/vision.py; rerun confirmed dom=gradual_zoom, share=100%, max_zoom_ratio=1.1455x (GT 1.15x)"
+    },
+    {
+      "area": "Corner HUD false-positive captions (synthetic benchmark cross-verification)",
+      "automated": "Initial run flagged caption_detected=True@0.789 on synth_rec_01 which had NO captions, only a flickering bottom_right HUD",
+      "visual": "Verified visually that synth_rec_01 has zero burned-in captions; only bottom_right corner activity",
+      "action": "Scoped caption/banner row stroke aggregation to the central 60% width band (x in [0.20, 0.80]); rerun confirmed synth_rec_01 caption_detected=False"
+    },
+    {
+      "area": "Thin background horizontal grid lines triggering split_screen_seam (synthetic benchmark)",
+      "automated": "Initial run flagged split_screen_ratio=1.0 at y=0.406 on synth_pop_01, synth_rec_01, and synth_rec_02",
+      "visual": "cut_before.png confirmed horizontal grid lines on the dark background were uniform color above and below, not a split-screen boundary",
+      "action": "Added cross-seam BGR color discontinuity >= 22.0 requirement in _detect_split_screen_seam(); rerun confirmed split_screen_ratio=0.0 on all non-split videos and 1.0 on synth_pop_03 (y=0.55 due to zoomed caption box below y=0.50)"
+    },
+    {
+      "area": "Residual known limitation: top_banner_detected false positive on textured stripes/checkerboard",
+      "automated": "synth_pop_01 (11.25s) and synth_rec_01 (6.5s) still triggered top_banner_detected=True after central-60% scoping",
+      "visual": "Confirmed synth_pop_01 and synth_rec_01 contain dense high-contrast vertical stripes/checkerboard patterns across y=0.02..0.30, not text banners",
+      "action": "Document honestly: static-pattern scenes can elevate top_banner_detected; treat as candidate signal pending visual confirmation on real MP4 runs"
+    },
+    {
+      "area": "Split-screen seam y offset when caption box overlays seam",
+      "automated": "synth_pop_03 detected split_screen_seam_y=0.55 instead of 0.50",
+      "visual": "synth_pop_03 contact sheet shows the opaque black caption box sits over y=0.49..0.55, shifting peak cross-seam color diff to the bottom edge of the caption box",
+      "action": "Documented as expected behavior when opaque boxes cover the divider seam"
+    }
+  ],
+  "caption_visual_spec": {
+    "summary": "1-word bold yellow uppercase (thick black outline, no box), centered at y~48%-61% (single-frame posters only; pop animation unverified without MP4)",
+    "delta_note": "Engine A currently emits 2-3 word white+gold lower-third captions (y~74.5%-79.2%); @clippingmaniaa posters sit ~20-25% frame height higher and use 1 word at a time (e.g. I, LOOK, WATCH, WHAT, THEY, WHY, YO) plus occasional pink/white *SFX* tags.",
+    "observed_word_count_per_frame": "1 word (9/11 full-res posters), 1-2 word *asterisk* SFX label (9wXnmr7UCZk: *SHAVING CREAM*; overview also shows *RIDING*, *PULLS OUT PIGEON*)",
+    "observed_color": "Bright yellow fill with thick black outline (primary), pink/red or white fill with black outline for *SFX* tags",
+    "observed_y_band_estimate_pct": "48-61% frame height (directly on center seam in 50/50 split-screens)",
+    "background_box": "None (outline/shadow only)",
+    "animation_verified": false
+  },
+  "framing_visual_spec": {
+    "layouts_observed_in_posters": "Full-frame vertical crop (eUFkorW-1kk, ZSUFoSfCAYI, MQFyJ1dRPxk, fTOI-lz3kTQ, --gr-GKiEqM, HaFKjBM4kzE); blurred-background 16:9/square letterbox (9wXnmr7UCZk, 6uz7QU-vFEA); stacked 50/50 2-panel split-screen (QFvxSBE7gMI, GS4wyEBocDs, C1vPpXxLnuE; plus overview 3UUz31GkGEo)",
+    "popular_vs_recent_poster_note": "All 3 inspected recent reaction Shorts (GS4wyEBocDs, C1vPpXxLnuE, QFvxSBE7gMI) use stacked 50/50 split-screen; top popular clips mix full-frame close-ups, IRL action, and occasional blurred-bg letterbox.",
+    "camera_motion_verified": false
+  },
+  "overlay_visual_spec": {
+    "top_hook_banner_card": "Not observed on any of the 20 @clippingmaniaa poster frames (0/20)",
+    "twitch_chat_visible": "Yes on MQFyJ1dRPxk (top-right approx x=62%-100%, y=0%-33% with viewer count overlay below chat)",
+    "sfx_asterisk_tags": "Observed on 3/20 posters in overview (*SHAVING CREAM*, *RIDING*, *PULLS OUT PIGEON*)",
+    "channel_watermark_visible": "None obvious on inspected 11 full-res posters"
+  }
+}

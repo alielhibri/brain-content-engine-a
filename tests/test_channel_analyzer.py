@@ -474,3 +474,78 @@ def test_view_count_parser_and_cohort_merge() -> None:
         ("r1", "recent"),
     ]
 
+
+def test_degraded_metadata_vtt_zero_pollution(tmp_path: Path) -> None:
+    from src.analysis.audio_script import analyze_vtt_only_transcript
+    from src.analysis.models import DatasetManifest, VideoAnalysisRecord, VideoManifestEntry, VisionMetrics
+    from src.analysis.rulebook import build_rulebook, render_context_md, render_report_md
+
+    vtt = tmp_path / "demo.vtt"
+    vtt.write_text(
+        "WEBVTT\n\n00:00:00.100 --> 00:00:01.600\nWait look at what happened\n\n"
+        "00:00:02.100 --> 00:00:04.200\nhe actually did it right now\n",
+        encoding="utf-8",
+    )
+    entry = VideoManifestEntry(
+        video_id="demo_403",
+        url="https://www.youtube.com/shorts/demo_403",
+        cohort="popular",
+        view_count=500_000,
+        like_count=25_000,
+        duration_sec=10.0,
+        width=1080,
+        height=1920,
+        native_fps=60.0,
+        audio_language="en",
+        local_subtitle_path=str(vtt),
+        download_status="blocked_bot_check",
+    )
+    vision = VisionMetrics(
+        video_id="demo_403",
+        width=1080,
+        height=1920,
+        native_fps=60.0,
+        total_frames_processed=0,
+        duration_sec=10.0,
+    )
+    audio = analyze_vtt_only_transcript(vtt, video_id="demo_403", duration_sec=10.0, audio_language_tag="en")
+    assert audio.has_audio is False
+    assert audio.integrated_lufs is None
+    assert audio.word_count == 11
+    assert audio.opening_3s_wps is not None and audio.opening_3s_wps > 0.0
+
+    manifest = DatasetManifest(
+        slug="clippingmaniaa_test",
+        source_url="https://www.youtube.com/@clippingmaniaa/shorts",
+        access_limited=True,
+        access_note="HTTP 403",
+        videos=[entry],
+    )
+    rec = VideoAnalysisRecord(manifest=entry, vision=vision, audio=audio)
+    rb = build_rulebook(manifest, [rec], analysis_dir=tmp_path, format_profile="clipping")
+    pop = rb["verified_quantitative"]["cohorts"]["popular"]
+    assert pop["duration_sec"]["median"] == 10.0
+    assert pop["native_fps"]["median"] == 60.0
+    assert pop["like_to_view_ratio"]["median"] == pytest.approx(0.05, abs=1e-4)
+    assert pop["words_per_minute"]["n"] == 1
+    assert pop["opening_3s_wps"]["n"] == 1
+    # Pixel & waveform metrics MUST remain strictly n=0, median=None (zero pollution)
+    for forbidden in (
+        "cuts_per_minute",
+        "motion_share_static",
+        "caption_y_center_pct",
+        "integrated_lufs",
+        "true_peak_dbfs",
+        "audio_silence_max_sec",
+    ):
+        assert pop[forbidden]["n"] == 0, f"{forbidden} polluted: {pop[forbidden]}"
+        assert pop[forbidden]["median"] is None
+    assert pop["caption_detected_rate"] is None
+    assert pop["ending_style_counts"] == {}
+    report = render_report_md(rb, [rec])
+    ctx = render_context_md(rb)
+    assert "n/a (403)" in report
+    assert "Residential-IP Local WSL Rerun Command" in report
+    assert len(ctx.splitlines()) <= 150
+
+

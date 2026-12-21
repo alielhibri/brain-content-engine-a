@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import urllib.error
 import urllib.request
@@ -450,6 +451,82 @@ def fetch_youtube_shorts_popular_and_recent(
     )
 
 
+def _download_public_poster(video_id: str, posters_dir: Path, timeout_sec: float = 15.0) -> Path | None:
+    """Fetch public YouTube poster frame (frame0.jpg / hqdefault.jpg) for single-frame visual review."""
+    posters_dir.mkdir(parents=True, exist_ok=True)
+    out_path = posters_dir / f"{video_id}.jpg"
+    if out_path.exists() and out_path.stat().st_size > 1000:
+        return out_path
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+    for name in ("frame0.jpg", "hqdefault.jpg"):
+        url = f"https://i.ytimg.com/vi/{video_id}/{name}"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            data = urllib.request.urlopen(req, timeout=timeout_sec).read()
+            if data and len(data) > 1000:
+                out_path.write_bytes(data)
+                return out_path
+        except Exception:
+            continue
+    return None
+
+
+def _populate_metadata_and_vtt_only(
+    ydl_module: Any,
+    entry: VideoManifestEntry,
+    videos_dir: Path,
+    posters_dir: Path,
+    js_runtimes: dict[str, dict[str, Any]],
+    sleep_interval: float,
+) -> None:
+    """Fetch public metadata, original VTT captions, and poster thumbnail without downloading MP4."""
+    meta_opts: dict[str, Any] = {
+        "skip_download": True,
+        "outtmpl": str(videos_dir / f"{entry.video_id}.%(ext)s"),
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": ["en-orig", "en"],
+        "subtitlesformat": "vtt/srt/best",
+        "sleep_interval_requests": max(0.5, min(1.5, sleep_interval / 2.0)),
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 1,
+    }
+    if js_runtimes:
+        meta_opts["js_runtimes"] = js_runtimes
+    try:
+        with ydl_module.YoutubeDL(meta_opts) as ydl:
+            vinfo = ydl.extract_info(entry.url, download=True)
+        if isinstance(vinfo, dict):
+            entry.title = str(vinfo.get("title") or entry.title)
+            entry.upload_date = str(vinfo.get("upload_date") or entry.upload_date)
+            if isinstance(vinfo.get("view_count"), (int, float)):
+                entry.view_count = int(vinfo["view_count"])
+            if isinstance(vinfo.get("like_count"), (int, float)):
+                entry.like_count = int(vinfo["like_count"])
+            if isinstance(vinfo.get("comment_count"), (int, float)):
+                entry.comment_count = int(vinfo["comment_count"])
+            if isinstance(vinfo.get("duration"), (int, float)) and vinfo["duration"] > 0:
+                entry.duration_sec = round(float(vinfo["duration"]), 3)
+            if isinstance(vinfo.get("width"), int) and vinfo["width"] > 0:
+                entry.width = vinfo["width"]
+            if isinstance(vinfo.get("height"), int) and vinfo["height"] > 0:
+                entry.height = vinfo["height"]
+            if isinstance(vinfo.get("fps"), (int, float)) and vinfo["fps"] > 0:
+                entry.native_fps = round(float(vinfo["fps"]), 3)
+            if vinfo.get("language"):
+                entry.audio_language = str(vinfo["language"])
+    except Exception:
+        pass
+
+    sub = _find_downloaded_subtitle(videos_dir, entry.video_id)
+    if sub is not None:
+        entry.local_subtitle_path = str(sub.resolve())
+    poster = _download_public_poster(entry.video_id, posters_dir)
+    if poster is not None:
+        entry.local_poster_path = str(poster.resolve())
+
+
 def collect_youtube_channel(
     url: str,
     *,
@@ -463,7 +540,8 @@ def collect_youtube_channel(
 ) -> DatasetManifest:
     """Collect metadata and download popular + recent Shorts politely via yt-dlp.
 
-    Never attempts anti-bot bypassing or cookie extraction. Stops cleanly if gated.
+    Never attempts anti-bot bypassing or cookie extraction. Stops MP4 attempts cleanly if gated,
+    collecting only public metadata, original captions (.vtt), and poster thumbnails.
     """
     try:
         import yt_dlp
@@ -472,7 +550,9 @@ def collect_youtube_channel(
 
     norm_url = _normalize_shorts_url(url)
     videos_dir = dataset_dir / "videos"
+    posters_dir = dataset_dir / "posters"
     videos_dir.mkdir(parents=True, exist_ok=True)
+    posters_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = DatasetManifest(
         slug=slug,
@@ -535,7 +615,13 @@ def collect_youtube_channel(
             recent_count=recent_count,
         )
 
+    js_runtimes: dict[str, dict[str, Any]] = {}
+    for rt in ("deno", "node", "bun"):
+        if shutil.which(rt):
+            js_runtimes[rt] = {}
+
     consecutive_bot_blocks = 0
+    consecutive_403 = 0
     for item in selected:
         vid = item["video_id"]
         vid_url = str(item.get("url") or f"https://www.youtube.com/shorts/{vid}")
@@ -569,24 +655,31 @@ def collect_youtube_channel(
                 sub = _find_downloaded_subtitle(videos_dir, vid)
                 if sub is not None:
                     entry.local_subtitle_path = str(sub.resolve())
+                poster = _download_public_poster(vid, posters_dir)
+                if poster is not None:
+                    entry.local_poster_path = str(poster.resolve())
                 entry.download_status = "downloaded"
                 manifest.videos.append(entry)
                 consecutive_bot_blocks = 0
+                consecutive_403 = 0
                 continue
             except Exception:
                 pass
 
-        if consecutive_bot_blocks >= 2:
-            entry.download_status = "skipped"
-            entry.error_message = "Skipped after consecutive YouTube bot-check/sign-in responses."
+        if consecutive_bot_blocks >= 2 or consecutive_403 >= 3:
+            entry.download_status = "blocked_bot_check"
+            entry.error_message = "MP4 download skipped after repeated HTTP 403/bot-check responses; public metadata/VTT/poster collected."
+            _populate_metadata_and_vtt_only(yt_dlp, entry, videos_dir, posters_dir, js_runtimes, sleep_interval)
             manifest.videos.append(entry)
+            _save_manifest(manifest, dataset_dir)
             continue
 
         dl_opts: dict[str, Any] = {
             "format": (
-                "bestvideo[ext=mp4]+bestaudio[format_note*=original][ext=m4a]/"
-                "bestvideo[ext=mp4]+bestaudio[language=en][ext=m4a]/"
-                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[format_note*=original][ext=m4a]/"
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[language=en][ext=m4a]/"
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[ext=m4a]/"
+                "bestvideo[ext=mp4][height<=1920]+bestaudio[ext=m4a]/"
                 "best[ext=mp4]/best"
             ),
             "merge_output_format": "mp4",
@@ -602,6 +695,8 @@ def collect_youtube_channel(
             "no_warnings": True,
             "retries": 1,
         }
+        if js_runtimes:
+            dl_opts["js_runtimes"] = js_runtimes
         try:
             with yt_dlp.YoutubeDL(dl_opts) as ydl:
                 vinfo = ydl.extract_info(vid_url, download=True)
@@ -614,6 +709,14 @@ def collect_youtube_channel(
                     entry.like_count = int(vinfo["like_count"])
                 if isinstance(vinfo.get("comment_count"), (int, float)):
                     entry.comment_count = int(vinfo["comment_count"])
+                if isinstance(vinfo.get("duration"), (int, float)) and vinfo["duration"] > 0:
+                    entry.duration_sec = round(float(vinfo["duration"]), 3)
+                if isinstance(vinfo.get("width"), int) and vinfo["width"] > 0:
+                    entry.width = vinfo["width"]
+                if isinstance(vinfo.get("height"), int) and vinfo["height"] > 0:
+                    entry.height = vinfo["height"]
+                if isinstance(vinfo.get("fps"), (int, float)) and vinfo["fps"] > 0:
+                    entry.native_fps = round(float(vinfo["fps"]), 3)
                 if vinfo.get("language"):
                     entry.audio_language = str(vinfo["language"])
 
@@ -642,8 +745,12 @@ def collect_youtube_channel(
                 sub = _find_downloaded_subtitle(videos_dir, vid)
                 if sub is not None:
                     entry.local_subtitle_path = str(sub.resolve())
+                poster = _download_public_poster(vid, posters_dir)
+                if poster is not None:
+                    entry.local_poster_path = str(poster.resolve())
                 entry.download_status = "downloaded"
                 consecutive_bot_blocks = 0
+                consecutive_403 = 0
         except Exception as exc:
             err = _sanitize_error(str(exc))
             entry.error_message = err
@@ -652,6 +759,13 @@ def collect_youtube_channel(
                 consecutive_bot_blocks += 1
                 manifest.access_limited = True
                 manifest.access_note = f"YouTube bot-check/sign-in gate encountered during video download: {err}"
+                _populate_metadata_and_vtt_only(yt_dlp, entry, videos_dir, posters_dir, js_runtimes, sleep_interval)
+            elif "http error 403" in err.lower() or "403: forbidden" in err.lower() or "downloaded file is empty" in err.lower():
+                entry.download_status = "blocked_bot_check"
+                consecutive_403 += 1
+                manifest.access_limited = True
+                manifest.access_note = f"YouTube googlevideo CDN returned HTTP 403 Forbidden (or empty stream): {err}"
+                _populate_metadata_and_vtt_only(yt_dlp, entry, videos_dir, posters_dir, js_runtimes, sleep_interval)
             else:
                 entry.download_status = "error"
 

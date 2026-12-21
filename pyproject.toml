@@ -13,6 +13,7 @@ dependencies = [
     "pillow>=10.0",
     "httpx>=0.27",
     "yt-dlp>=2024.8.0",
+    "yt-dlp-ejs>=0.9.0",
     "faster-whisper>=1.0.0",
     "numpy>=1.26",
     "pymunk>=6.8",
