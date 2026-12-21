@@ -15,8 +15,17 @@
     </a>
     <nav class="nav" aria-label="Primary">
       <a href="/" class="{{ 'active' if active_nav == 'overview' else '' }}">Runs</a>
+      <a href="/campaigns" class="{{ 'active' if active_nav == 'campaigns' else '' }}">Campaigns</a>
       <a href="/research" class="{{ 'active' if active_nav == 'research' else '' }}">Research</a>
       <a href="/ledger" class="{{ 'active' if active_nav == 'ledger' else '' }}">Ledger</a>
+      {% if active_nav != 'login' and get_host_health is defined %}
+      {% set hh = get_host_health() %}
+      <span class="mono badge {{ 'badge-pass' if hh.status == 'ok' else ('badge-warn' if hh.status == 'warn' else 'badge-fail') }}"
+            title="Host Health: {{ hh.status|upper }} (can_render={{ hh.can_render }})"
+            style="margin-left:6px;white-space:nowrap;">
+        DISK {{ "%.1f"|format(hh.disk_free_gb) }}G | RAM {{ "%.1f"|format(hh.ram_available_gb) ~ 'G' if hh.ram_available_gb is not none else 'n/a' }} | CPU {{ "%.0f"|format(hh.cpu_temp_c) ~ 'C' if hh.cpu_temp_c is not none else 'n/a' }}
+      </span>
+      {% endif %}
       {% if token_required and active_nav != 'login' %}
       <form method="post" action="/logout" style="display:inline;margin:0;">
         {% if csrf_token %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{% endif %}

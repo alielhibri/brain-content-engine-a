@@ -10,11 +10,12 @@ Group=ali
 WorkingDirectory=/home/ali/brain-content-engine-a
 EnvironmentFile=/home/ali/brain-content-engine-a/.env
 Environment=PYTHONUNBUFFERED=1
-# Update --host if brain-server's Tailscale IP changes (`tailscale ip -4`).
+# Bind strictly to loopback and expose privately over HTTPS via:
+#   sudo tailscale serve --bg http://127.0.0.1:8787
 ExecStart=/home/ali/brain-content-engine-a/.venv/bin/python -m src.cli serve \
   --output-dir /home/ali/brain-content-engine-a/output \
   --db-path /home/ali/brain-content-engine-a/data/content.db \
-  --host 100.73.120.42 \
+  --host 127.0.0.1 \
   --port 8787
 Restart=on-failure
 RestartSec=5

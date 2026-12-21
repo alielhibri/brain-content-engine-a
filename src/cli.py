@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
-from src.config import ResourceConfig, load_campaign_config
+from src.campaigns.registry import (
+    CampaignEligibilityError,
+    CampaignRegistry,
+    CommercialCampaign,
+)
+from src.config import FramingMode, Platform, ResourceConfig, load_campaign_config
 from src.engines.physics_2d import generate_physics_video
 from src.engines.script_to_short import load_niche_template, run_script_to_short
+from src.health import check_host_health
 from src.models import RunManifest
 from src.pipeline import run_pipeline
 from src.providers.base import LLMProvider
@@ -285,6 +292,88 @@ def build_parser() -> argparse.ArgumentParser:
     srv_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; pass Tailscale IP for remote phone review)")
     srv_p.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
 
+    # ---- Subcommand 7: campaigns (Commercial Campaign Registry & Eligibility Tracker) ----
+    camp_p = sub.add_parser(
+        "campaigns",
+        help="Manage commercial campaigns, eligibility gates, and Engine A config exports",
+    )
+    camp_sub = camp_p.add_subparsers(dest="campaigns_command", required=True)
+
+    c_add = camp_sub.add_parser("add", help="Add or update a commercial campaign in SQLite")
+    c_add.add_argument("--id", dest="campaign_id", default="", help="Optional slug ID (auto-derived from --name if omitted)")
+    c_add.add_argument("--name", required=True, help="Campaign display name")
+    c_add.add_argument("--platform", default="whop", help="Commercial platform (e.g. whop, direct)")
+    c_add.add_argument("--brand", default="", help="Sponsor or brand name")
+    elig_grp = c_add.add_mutually_exclusive_group()
+    elig_grp.add_argument("--eligible", dest="eligible", action="store_true", default=True, help="Mark campaign eligible (default)")
+    elig_grp.add_argument("--ineligible", dest="eligible", action="store_false", help="Mark campaign ineligible")
+    c_add.add_argument("--eligibility-notes", default="", help="Eligibility rules or rejection rationale")
+    c_add.add_argument(
+        "--payout-model",
+        choices=["per_1k_views", "fixed_per_video", "affiliate"],
+        default="per_1k_views",
+        help="Payout structure",
+    )
+    c_add.add_argument("--payout-rate-usd", type=float, default=0.0, help="Rate in USD")
+    c_add.add_argument("--max-payout-usd", type=float, default=0.0, help="Max payout cap in USD")
+    c_add.add_argument("--remaining-budget-usd", type=float, default=0.0, help="Remaining campaign budget in USD")
+    c_add.add_argument("--deadline-utc", default="", help="Optional ISO-8601 UTC deadline")
+    c_add.add_argument("--min-duration", type=float, default=25.0, help="Minimum clip duration in seconds (default: 25)")
+    c_add.add_argument("--max-duration", type=float, default=55.0, help="Maximum clip duration in seconds (default: 55)")
+    c_add.add_argument("--disclosures", default="", help="Comma-separated required disclosures (e.g. '#ad,Paid partnership')")
+    c_add.add_argument("--authorized-sources", default="", help="Comma-separated authorized source URLs or channel IDs")
+    c_add.add_argument(
+        "--status",
+        choices=["active", "paused", "closed", "ineligible"],
+        default="active",
+        help="Campaign lifecycle status",
+    )
+    c_add.add_argument("--priority-score", type=float, default=0.0, help="Numeric priority score (higher appears first)")
+    c_add.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite WAL database path (default: data/content.db)")
+
+    c_list = camp_sub.add_parser("list", help="List commercial campaigns from SQLite")
+    c_list.add_argument("--eligible-only", action="store_true", help="Show only eligible campaigns")
+    c_list.add_argument(
+        "--status",
+        choices=["active", "paused", "closed", "ineligible"],
+        default=None,
+        help="Filter by lifecycle status",
+    )
+    c_list.add_argument("--json", dest="as_json", action="store_true", help="Print JSON array")
+    c_list.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite WAL database path (default: data/content.db)")
+
+    c_exp = camp_sub.add_parser("export-config", help="Export an Engine A CampaignConfig JSON from a DB campaign")
+    c_exp.add_argument("--id", dest="campaign_id", required=True, help="Campaign ID to export")
+    c_exp.add_argument("--out", required=True, help="Destination JSON path (e.g. campaigns/<slug>.json)")
+    c_exp.add_argument("--force", action="store_true", help="Override eligibility/status gate with a warning")
+    c_exp.add_argument(
+        "--target-platform",
+        choices=[p.value for p in Platform],
+        default=Platform.YOUTUBE_SHORTS.value,
+        help="Target short-form video platform (default: youtube_shorts)",
+    )
+    c_exp.add_argument(
+        "--framing-mode",
+        choices=[m.value for m in FramingMode],
+        default=FramingMode.PODCAST_SMART.value,
+        help="Framing mode for exported Engine A config (default: podcast_smart)",
+    )
+    c_exp.add_argument("--clips", type=int, default=5, help="num_clips in exported config (default: 5)")
+    c_exp.add_argument("--variants", type=int, default=2, help="variants_per_clip in exported config (default: 2)")
+    c_exp.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite WAL database path (default: data/content.db)")
+
+    # ---- Subcommand 8: health (Dell Pre-Render Host Health Guard) ----
+    hlth_p = sub.add_parser(
+        "health",
+        help="Run lightweight Linux pre-render host health check (disk, RAM, CPU temperature)",
+    )
+    hlth_p.add_argument("--output-dir", default="output", help="Output directory to check disk space on (default: output)")
+    hlth_p.add_argument("--min-disk-gb", type=float, default=10.0, help="Minimum free disk space in GB (default: 10.0)")
+    hlth_p.add_argument("--min-ram-gb", type=float, default=2.0, help="Minimum available RAM in GB (default: 2.0)")
+    hlth_p.add_argument("--warn-temp-c", type=float, default=80.0, help="CPU warning temperature in Celsius (default: 80.0)")
+    hlth_p.add_argument("--block-temp-c", type=float, default=90.0, help="CPU render-block temperature in Celsius (default: 90.0)")
+    hlth_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
     return parser
 
 
@@ -295,6 +384,94 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             return _run_command(args)
+
+        if args.command == "health":
+            rep = check_host_health(
+                output_dir=Path(args.output_dir),
+                min_disk_gb=args.min_disk_gb,
+                min_ram_gb=args.min_ram_gb,
+                warn_temp_c=args.warn_temp_c,
+                block_temp_c=args.block_temp_c,
+            )
+            if args.as_json:
+                print(json.dumps(rep.to_dict(), indent=2))
+            else:
+                ram_str = (
+                    f"{rep.ram_available_gb:.2f}/{rep.ram_total_gb:.2f} GB"
+                    if rep.ram_available_gb is not None and rep.ram_total_gb is not None
+                    else "unavailable"
+                )
+                temp_str = f"{rep.cpu_temp_c:.1f}C ({rep.cpu_temp_status})" if rep.cpu_temp_c is not None else "unavailable"
+                print(f"Host Health: {rep.status.upper()} (can_render={rep.can_render})")
+                print(f"  Disk ({rep.output_dir}): {rep.disk_free_gb:.2f}/{rep.disk_total_gb:.2f} GB free (min {rep.min_disk_gb:.1f} GB)")
+                print(f"  RAM:        {ram_str} free (min {rep.min_ram_gb:.1f} GB)")
+                print(f"  CPU Temp:   {temp_str} (warn {rep.warn_temp_c:.0f}C / block {rep.block_temp_c:.0f}C)")
+                for w in rep.warnings:
+                    print(f"  WARN:  {w}")
+                for b in rep.blockers:
+                    print(f"  BLOCK: {b}")
+            return 0 if rep.can_render else 2
+
+        if args.command == "campaigns":
+            registry = CampaignRegistry(db_path=Path(args.db_path))
+            if args.campaigns_command == "add":
+                camp = CommercialCampaign(
+                    campaign_id=args.campaign_id,
+                    name=args.name,
+                    platform=args.platform,
+                    brand=args.brand,
+                    eligible=bool(args.eligible),
+                    eligibility_notes=args.eligibility_notes,
+                    payout_model=args.payout_model,
+                    payout_rate_usd=args.payout_rate_usd,
+                    max_payout_usd=args.max_payout_usd,
+                    remaining_budget_usd=args.remaining_budget_usd,
+                    deadline_utc=args.deadline_utc,
+                    min_duration_sec=args.min_duration,
+                    max_duration_sec=args.max_duration,
+                    required_disclosures=args.disclosures,
+                    authorized_sources=args.authorized_sources,
+                    status=args.status,
+                    priority_score=args.priority_score,
+                )
+                saved = registry.upsert(camp)
+                print(
+                    f"Saved campaign '{saved.campaign_id}' ({saved.name}) | platform={saved.platform} "
+                    f"| eligible={saved.eligible} | status={saved.status} | priority={saved.priority_score:.1f}"
+                )
+                return 0
+
+            if args.campaigns_command == "list":
+                items = registry.list(eligible_only=bool(args.eligible_only), status=args.status)
+                if args.as_json:
+                    print(json.dumps([c.model_dump(mode="json") for c in items], indent=2))
+                else:
+                    if not items:
+                        print("No campaigns found.")
+                    else:
+                        for c in items:
+                            elig_tag = "ELIGIBLE" if c.eligible else "INELIGIBLE"
+                            print(
+                                f"- {c.campaign_id} [{elig_tag} | {c.status.upper()}] {c.name} "
+                                f"({c.platform}/{c.brand or 'n/a'}) | {c.payout_model} ${c.payout_rate_usd:.2f} "
+                                f"| budget=${c.remaining_budget_usd:.2f} | prio={c.priority_score:.1f}"
+                            )
+                return 0
+
+            if args.campaigns_command == "export-config":
+                cfg, dest, warnings = registry.export_engine_a_config(
+                    campaign_id=args.campaign_id,
+                    out_path=Path(args.out),
+                    force=bool(args.force),
+                    target_platform=Platform(args.target_platform),
+                    framing_mode=FramingMode(args.framing_mode),
+                    num_clips=args.clips,
+                    variants_per_clip=args.variants,
+                )
+                for w in warnings:
+                    print(f"WARNING: {w}", file=sys.stderr)
+                print(f"Exported Engine A CampaignConfig for '{cfg.campaign_name}' -> {dest}")
+                return 0
 
         if args.command == "serve":
             import os
@@ -436,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Skipped Duplicates: {summary.skipped_duplicates}")
                 print("=" * 72)
                 return 0
-    except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+    except (ValueError, KeyError, RuntimeError, FileNotFoundError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

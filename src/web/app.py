@@ -20,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator
 
+from src.campaigns.registry import CampaignRegistry, CommercialCampaign
+from src.health import check_host_health
 from src.models import RunManifest
 from src.publish.base import PublishPlatform, Publisher, redact_secrets
 from src.publish.ledger import (
@@ -311,6 +313,7 @@ def create_app(
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     ledger = ContentLedger(db_path=db_path)
+    campaign_registry = CampaignRegistry(db_path=db_path)
 
     resolved_token = (ui_token if ui_token is not None else os.environ.get("BRAIN_UI_TOKEN", "")).strip()
     token_required = bool(resolved_token)
@@ -328,6 +331,7 @@ def create_app(
     # Strict Jinja2 autoescaping is enabled by default for .html; assert explicitly for clarity
     templates.env.autoescape = True
     templates.env.globals["csrf_token"] = csrf_token_value
+    templates.env.globals["get_host_health"] = lambda: check_host_health(output_dir=out_root)
 
     @app.middleware("http")
     async def _security_headers_middleware(request: Request, call_next: Any) -> Response:
@@ -760,6 +764,123 @@ def create_app(
                 "financials": financials,
             },
         )
+
+    # ---- Page 5: Commercial Campaign Registry & Eligibility Tab ----
+    @app.get("/campaigns", response_class=HTMLResponse)
+    def campaigns_page(request: Request, eligible_only: bool = False) -> Response:
+        redir = _require_auth_page(request)
+        if redir is not None:
+            return redir
+
+        campaigns = campaign_registry.list(eligible_only=eligible_only)
+        eligible_count = sum(1 for c in campaigns if c.eligible and c.status != "ineligible")
+        return templates.TemplateResponse(
+            request=request,
+            name="campaigns.html",
+            context={
+                "active_nav": "campaigns",
+                "token_required": token_required,
+                "campaigns": campaigns,
+                "eligible_only": eligible_only,
+                "eligible_count": eligible_count,
+                "error": "",
+            },
+        )
+
+    @app.post("/campaigns", response_class=HTMLResponse)
+    def campaigns_form_submit(
+        request: Request,
+        csrf_token: str = Form(default=""),
+        campaign_id: str = Form(default="", max_length=96),
+        name: str = Form(..., max_length=160),
+        platform: str = Form(default="whop", max_length=64),
+        brand: str = Form(default="", max_length=120),
+        eligible: str = Form(default=""),
+        eligibility_notes: str = Form(default="", max_length=500),
+        payout_model: str = Form(default="per_1k_views"),
+        payout_rate_usd: float = Form(default=0.0),
+        max_payout_usd: float = Form(default=0.0),
+        remaining_budget_usd: float = Form(default=0.0),
+        deadline_utc: str = Form(default="", max_length=64),
+        min_duration_sec: float = Form(default=25.0),
+        max_duration_sec: float = Form(default=55.0),
+        required_disclosures: str = Form(default="", max_length=500),
+        authorized_sources: str = Form(default="", max_length=1000),
+        status_val: str = Form(default="active", alias="status"),
+        priority_score: float = Form(default=0.0),
+    ) -> Response:
+        _verify_same_origin(request)
+        auth_kind = _auth_method(request)
+        if auth_kind is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+            )
+        if auth_kind == "cookie":
+            supplied = (csrf_token or request.headers.get(_CSRF_HEADER_NAME) or "").strip()
+            if not supplied or not _safe_digest_eq(supplied, csrf_token_value):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Missing or invalid CSRF token",
+                )
+
+        is_eligible = eligible.strip().lower() in {"1", "true", "on", "yes"}
+        try:
+            camp = CommercialCampaign(
+                campaign_id=campaign_id,
+                name=name,
+                platform=platform,
+                brand=brand,
+                eligible=is_eligible,
+                eligibility_notes=eligibility_notes,
+                payout_model=payout_model,  # type: ignore[arg-type]
+                payout_rate_usd=payout_rate_usd,
+                max_payout_usd=max_payout_usd,
+                remaining_budget_usd=remaining_budget_usd,
+                deadline_utc=deadline_utc,
+                min_duration_sec=min_duration_sec,
+                max_duration_sec=max_duration_sec,
+                required_disclosures=required_disclosures,
+                authorized_sources=authorized_sources,
+                status=status_val,  # type: ignore[arg-type]
+                priority_score=priority_score,
+            )
+            campaign_registry.upsert(camp)
+        except (ValidationError, ValueError) as exc:
+            campaigns = campaign_registry.list()
+            eligible_count = sum(1 for c in campaigns if c.eligible and c.status != "ineligible")
+            return templates.TemplateResponse(
+                request=request,
+                name="campaigns.html",
+                context={
+                    "active_nav": "campaigns",
+                    "token_required": token_required,
+                    "campaigns": campaigns,
+                    "eligible_only": False,
+                    "eligible_count": eligible_count,
+                    "error": redact_secrets(str(exc), resolved_token),
+                },
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        return RedirectResponse(url="/campaigns", status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.get("/api/campaigns")
+    def api_list_campaigns(request: Request, eligible_only: bool = False) -> JSONResponse:
+        _require_auth_api(request)
+        items = campaign_registry.list(eligible_only=eligible_only)
+        return JSONResponse({"ok": True, "campaigns": [c.model_dump(mode="json") for c in items]})
+
+    @app.post("/api/campaigns")
+    def api_upsert_campaign(request: Request, payload: CommercialCampaign) -> JSONResponse:
+        _require_auth_api(request, state_changing=True)
+        saved = campaign_registry.upsert(payload)
+        return JSONResponse({"ok": True, "campaign": saved.model_dump(mode="json")})
+
+    @app.get("/api/health")
+    def api_host_health(request: Request) -> JSONResponse:
+        _require_auth_api(request)
+        rep = check_host_health(output_dir=out_root)
+        return JSONResponse(rep.to_dict())
 
     # ---- API: Human Approve / Reject Video ----
     @app.post("/api/runs/{run_id}/videos/{video_id}/review")

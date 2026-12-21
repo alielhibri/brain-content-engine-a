@@ -1,0 +1,197 @@
+{% extends "base.html" %}
+{% block title %}Campaigns — Brain Content Control Room{% endblock %}
+{% block content %}
+
+<section class="kpi-strip" aria-label="Campaign Metrics">
+  <div class="kpi-cell">
+    <div class="kpi-label">Total Campaigns</div>
+    <div class="kpi-value">{{ campaigns|length }}</div>
+    <div class="kpi-sub">Tracked in SQLite</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">Eligible Active</div>
+    <div class="kpi-value">{{ eligible_count }}</div>
+    <div class="kpi-sub">Cleared for export</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">Ineligible / Hold</div>
+    <div class="kpi-value">{{ campaigns|length - eligible_count }}</div>
+    <div class="kpi-sub">Blocked by gate</div>
+  </div>
+  <div class="kpi-cell">
+    <div class="kpi-label">Filter</div>
+    <div class="kpi-value">
+      {% if eligible_only %}
+      <a class="btn btn-sm" href="/campaigns">Show All</a>
+      {% else %}
+      <a class="btn btn-sm btn-accent" href="/campaigns?eligible_only=true">Eligible Only</a>
+      {% endif %}
+    </div>
+    <div class="kpi-sub">Eligibility gate</div>
+  </div>
+</section>
+
+<div class="section-head">
+  <h1>Commercial Campaign Registry &amp; Eligibility Tracker</h1>
+  <span class="mono" style="font-size:11px;color:var(--text-muted);">Ordered by priority</span>
+</div>
+
+{% if error %}
+<div class="run-row" style="border-color:var(--fail);background:var(--fail-bg);margin-bottom:12px;">
+  <div class="mono" style="font-size:12px;color:var(--fail);">Validation error: {{ error }}</div>
+</div>
+{% endif %}
+
+{% if not campaigns %}
+<div class="run-row" style="margin-bottom:16px;">
+  <p class="mono" style="margin:0;color:var(--text-muted);">No commercial campaigns registered yet.</p>
+</div>
+{% else %}
+<div class="run-list" style="margin-bottom:18px;">
+  {% for c in campaigns %}
+  <article class="run-row">
+    <div class="run-row-top">
+      <div class="run-title">
+        {% if c.eligible and c.status != 'ineligible' %}
+        <span class="badge badge-pass">ELIGIBLE</span>
+        {% else %}
+        <span class="badge badge-fail">INELIGIBLE</span>
+        {% endif %}
+        <span class="badge">{{ c.status|upper }}</span>
+        <span class="badge badge-engine">{{ c.platform|upper }}</span>
+        <strong class="mono">{{ c.campaign_id }}</strong>
+        <span>{{ c.name }}</span>
+      </div>
+      <span class="mono" style="font-size:12px;color:var(--text-muted);">
+        priority={{ "%.1f"|format(c.priority_score) }}
+      </span>
+    </div>
+
+    <div class="run-meta">
+      <span>brand={{ c.brand or 'n/a' }}</span>
+      <span>payout={{ c.payout_model }} @ ${{ "%.2f"|format(c.payout_rate_usd) }}</span>
+      <span>max=${{ "%.2f"|format(c.max_payout_usd) }}</span>
+      <span>budget=${{ "%.2f"|format(c.remaining_budget_usd) }}</span>
+      <span>duration={{ "%.0f"|format(c.min_duration_sec) }}-{{ "%.0f"|format(c.max_duration_sec) }}s</span>
+      <span>deadline={{ c.deadline_utc or 'none' }}</span>
+    </div>
+
+    {% if c.eligibility_notes %}
+    <div class="mono" style="font-size:12px;color:var(--text-muted);margin-top:6px;">
+      Eligibility notes: {{ c.eligibility_notes }}
+    </div>
+    {% endif %}
+
+    {% if c.required_disclosures %}
+    <div class="mono" style="font-size:11px;color:var(--warn);margin-top:4px;">
+      Disclosures: {{ c.required_disclosures|join(', ') }}
+    </div>
+    {% endif %}
+
+    {% if c.authorized_sources %}
+    <div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:4px;">
+      Authorized sources: {{ c.authorized_sources|join(', ') }}
+    </div>
+    {% endif %}
+  </article>
+  {% endfor %}
+</div>
+{% endif %}
+
+<section class="run-row" aria-label="Add or Update Campaign">
+  <div class="section-head" style="margin-top:0;">
+    <h2>Add / Update Campaign</h2>
+    <span class="mono" style="font-size:11px;color:var(--text-muted);">Existing campaign_id updates in place</span>
+  </div>
+  <form method="post" action="/campaigns">
+    {% if csrf_token %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{% endif %}
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:10px;">
+      <label class="mono" style="font-size:11px;">
+        Campaign Name *
+        <input type="text" name="name" required maxlength="160" placeholder="Whop Clipping Bounty Q1" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Campaign ID (optional slug)
+        <input type="text" name="campaign_id" maxlength="96" placeholder="auto-from-name" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Platform *
+        <input type="text" name="platform" value="whop" required maxlength="64" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Brand
+        <input type="text" name="brand" maxlength="120" placeholder="Sponsor brand" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Payout Model
+        <select name="payout_model" style="width:100%;margin-top:4px;">
+          <option value="per_1k_views">per_1k_views</option>
+          <option value="fixed_per_video">fixed_per_video</option>
+          <option value="affiliate">affiliate</option>
+        </select>
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Payout Rate (USD)
+        <input type="number" name="payout_rate_usd" step="0.01" min="0" value="0" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Max Payout (USD)
+        <input type="number" name="max_payout_usd" step="0.01" min="0" value="0" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Remaining Budget (USD)
+        <input type="number" name="remaining_budget_usd" step="0.01" min="0" value="0" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Deadline (ISO-8601 UTC)
+        <input type="text" name="deadline_utc" maxlength="64" placeholder="2026-12-31T23:59:59Z" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Min Duration (s)
+        <input type="number" name="min_duration_sec" step="1" min="5" max="180" value="25" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Max Duration (s)
+        <input type="number" name="max_duration_sec" step="1" min="5" max="180" value="55" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Status
+        <select name="status" style="width:100%;margin-top:4px;">
+          <option value="active">active</option>
+          <option value="paused">paused</option>
+          <option value="closed">closed</option>
+          <option value="ineligible">ineligible</option>
+        </select>
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Priority Score
+        <input type="number" name="priority_score" step="0.1" value="0" style="width:100%;margin-top:4px;">
+      </label>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-bottom:10px;">
+      <label class="mono" style="font-size:11px;">
+        Eligibility Notes
+        <input type="text" name="eligibility_notes" maxlength="500" placeholder="EU payout supported / min views requirement" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Required Disclosures (comma-separated)
+        <input type="text" name="required_disclosures" maxlength="500" placeholder="#ad, Paid partnership" style="width:100%;margin-top:4px;">
+      </label>
+      <label class="mono" style="font-size:11px;">
+        Authorized Sources (comma-separated)
+        <input type="text" name="authorized_sources" maxlength="1000" placeholder="https://youtube.com/@channel" style="width:100%;margin-top:4px;">
+      </label>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+      <label class="mono" style="font-size:12px;display:flex;align-items:center;gap:6px;">
+        <input type="checkbox" name="eligible" value="true" checked>
+        Eligible for production &amp; export
+      </label>
+      <button class="btn btn-accent btn-sm" type="submit">Save Campaign</button>
+    </div>
+  </form>
+</section>
+
+{% endblock %}

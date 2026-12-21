@@ -100,6 +100,30 @@ class ContentLedger:
                     revenue_currency TEXT NOT NULL DEFAULT 'USD' CHECK(revenue_currency IN ('USD', 'EUR')),
                     notes TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS campaigns (
+                    campaign_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    brand TEXT NOT NULL DEFAULT '',
+                    eligible INTEGER NOT NULL DEFAULT 1 CHECK(eligible IN (0, 1)),
+                    eligibility_notes TEXT NOT NULL DEFAULT '',
+                    payout_model TEXT NOT NULL DEFAULT 'per_1k_views'
+                        CHECK(payout_model IN ('per_1k_views', 'fixed_per_video', 'affiliate')),
+                    payout_rate_usd REAL NOT NULL DEFAULT 0.0 CHECK(payout_rate_usd >= 0.0),
+                    max_payout_usd REAL NOT NULL DEFAULT 0.0 CHECK(max_payout_usd >= 0.0),
+                    remaining_budget_usd REAL NOT NULL DEFAULT 0.0 CHECK(remaining_budget_usd >= 0.0),
+                    deadline_utc TEXT NOT NULL DEFAULT '',
+                    min_duration_sec REAL NOT NULL DEFAULT 25.0 CHECK(min_duration_sec >= 5.0),
+                    max_duration_sec REAL NOT NULL DEFAULT 55.0 CHECK(max_duration_sec >= min_duration_sec),
+                    required_disclosures TEXT NOT NULL DEFAULT '',
+                    authorized_sources_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'active'
+                        CHECK(status IN ('active', 'paused', 'closed', 'ineligible')),
+                    priority_score REAL NOT NULL DEFAULT 0.0
+                );
                 """
             )
 
@@ -369,6 +393,118 @@ class ContentLedger:
                 "SELECT * FROM run_financials ORDER BY updated_at DESC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def upsert_campaign(
+        self,
+        *,
+        campaign_id: str,
+        name: str,
+        platform: str,
+        brand: str = "",
+        eligible: bool = True,
+        eligibility_notes: str = "",
+        payout_model: str = "per_1k_views",
+        payout_rate_usd: float = 0.0,
+        max_payout_usd: float = 0.0,
+        remaining_budget_usd: float = 0.0,
+        deadline_utc: str = "",
+        min_duration_sec: float = 25.0,
+        max_duration_sec: float = 55.0,
+        required_disclosures: str = "",
+        authorized_sources_json: str = "[]",
+        status: str = "active",
+        priority_score: float = 0.0,
+    ) -> dict[str, Any]:
+        """Insert or update a commercial campaign record in SQLite."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO campaigns (
+                    campaign_id, created_at, updated_at, name, platform, brand,
+                    eligible, eligibility_notes, payout_model, payout_rate_usd,
+                    max_payout_usd, remaining_budget_usd, deadline_utc,
+                    min_duration_sec, max_duration_sec, required_disclosures,
+                    authorized_sources_json, status, priority_score
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(campaign_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    name = excluded.name,
+                    platform = excluded.platform,
+                    brand = excluded.brand,
+                    eligible = excluded.eligible,
+                    eligibility_notes = excluded.eligibility_notes,
+                    payout_model = excluded.payout_model,
+                    payout_rate_usd = excluded.payout_rate_usd,
+                    max_payout_usd = excluded.max_payout_usd,
+                    remaining_budget_usd = excluded.remaining_budget_usd,
+                    deadline_utc = excluded.deadline_utc,
+                    min_duration_sec = excluded.min_duration_sec,
+                    max_duration_sec = excluded.max_duration_sec,
+                    required_disclosures = excluded.required_disclosures,
+                    authorized_sources_json = excluded.authorized_sources_json,
+                    status = excluded.status,
+                    priority_score = excluded.priority_score
+                """,
+                (
+                    campaign_id,
+                    now_iso,
+                    now_iso,
+                    name,
+                    platform,
+                    brand,
+                    1 if eligible else 0,
+                    eligibility_notes,
+                    payout_model,
+                    float(payout_rate_usd),
+                    float(max_payout_usd),
+                    float(remaining_budget_usd),
+                    deadline_utc,
+                    float(min_duration_sec),
+                    float(max_duration_sec),
+                    required_disclosures,
+                    authorized_sources_json,
+                    status,
+                    float(priority_score),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM campaigns WHERE campaign_id = ?", (campaign_id,)
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+    def get_campaign(self, campaign_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM campaigns WHERE campaign_id = ?", (campaign_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_campaigns(
+        self,
+        *,
+        eligible_only: bool = False,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if eligible_only:
+            clauses.append("eligible = 1 AND status != 'ineligible'")
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM campaigns {where} ORDER BY priority_score DESC, updated_at DESC",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_campaign(self, campaign_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM campaigns WHERE campaign_id = ?", (campaign_id,))
+            return cur.rowcount > 0
 
 
 MANUAL_COMMERCIAL_GATES: set[str] = {
