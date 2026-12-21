@@ -1,4 +1,4 @@
-"""CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research|serve> ..."""
+"""CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research|serve|critique|analyze-channel> ..."""
 
 from __future__ import annotations
 
@@ -296,6 +296,29 @@ def build_parser() -> argparse.ArgumentParser:
     crt_p.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite WAL database path (default: data/content.db)")
     crt_p.add_argument("--mock-critic", action="store_true", help="Use offline deterministic MockVideoCritic ($0)")
 
+    # ---- Subcommand 8: analyze-channel (Reusable Quantitative Video Style Analysis) ----
+    ana_p = sub.add_parser(
+        "analyze-channel",
+        help="Run reusable native-frame quantitative video style analysis on a YouTube Shorts channel or local directory",
+    )
+    ana_p.add_argument("--url", default=None, help="YouTube channel or Shorts URL (e.g. https://www.youtube.com/@clippingmaniaa/shorts)")
+    ana_p.add_argument("--slug", required=True, help="Output folder slug under analysis/<slug>/ (e.g. clippingmaniaa)")
+    ana_p.add_argument("--popular", type=int, default=15, help="Number of most popular Shorts to collect (default: 15)")
+    ana_p.add_argument("--recent", type=int, default=5, help="Number of most recent Shorts to collect (default: 5)")
+    ana_p.add_argument("--local-dir", default=None, help="Optional offline directory of .mp4 files")
+    ana_p.add_argument("--output-dir", default="analysis", help="Output directory for rulebook/report/context (default: analysis)")
+    ana_p.add_argument("--dataset-dir", default=None, help="Optional dataset cache directory (default: reference_datasets/<slug>)")
+    ana_p.add_argument("--sleep-interval", type=float, default=2.0, help="Polite yt-dlp sleep interval in seconds (default: 2.0)")
+    ana_p.add_argument("--whisper-model", default="base", help="faster-whisper CPU model size (default: base)")
+    ana_p.add_argument("--skip-whisper", action="store_true", help="Skip Whisper transcription (use sidecar captions if present)")
+    ana_p.add_argument("--force", action="store_true", help="Re-analyze videos even if cached per-video JSON metrics exist")
+    ana_p.add_argument(
+        "--format-profile",
+        choices=["auto", "clipping", "generic"],
+        default="auto",
+        help="Rulebook comparison profile: auto, clipping (includes Engine A upgrade spec), or generic",
+    )
+
     return parser
 
 
@@ -306,6 +329,42 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             return _run_command(args)
+
+        if args.command == "analyze-channel":
+            from src.analysis.runner import analyze_channel
+
+            if not args.url and not args.local_dir:
+                raise ValueError("analyze-channel requires either --url or --local-dir.")
+
+            manifest, records, rulebook, rb_path, rp_path, cx_path = analyze_channel(
+                slug=args.slug,
+                url=args.url,
+                local_dir=Path(args.local_dir) if args.local_dir else None,
+                popular_count=args.popular,
+                recent_count=args.recent,
+                output_dir=Path(args.output_dir),
+                dataset_dir=Path(args.dataset_dir) if args.dataset_dir else None,
+                sleep_interval=args.sleep_interval,
+                whisper_model=args.whisper_model,
+                skip_whisper=bool(args.skip_whisper),
+                force=bool(args.force),
+                format_profile=args.format_profile,
+            )
+            ss = rulebook["verified_quantitative"]["sample_summary"]
+            print("=" * 72)
+            print(f"BRAIN CONTENT DIVISION — CHANNEL STYLE ANALYSIS ({args.slug})")
+            print("=" * 72)
+            print(f"Source:            {args.url or args.local_dir}")
+            print(f"Videos Processed:  {ss['videos_processed']} / {ss['videos_in_manifest']} (popular={ss['popular_processed']}, recent={ss['recent_processed']})")
+            print(f"Native Frames:     {ss['total_native_frames_processed']:,}")
+            print(f"Access Limited:    {ss['access_limited']}")
+            if ss.get("access_note"):
+                print(f"Access Note:       {ss['access_note']}")
+            print(f"Rulebook JSON:     {rb_path}")
+            print(f"Report MD:         {rp_path}")
+            print(f"Context MD:        {cx_path}")
+            print("=" * 72)
+            return 0
 
         if args.command == "critique":
             from src.review.video_critic import (

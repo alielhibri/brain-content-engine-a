@@ -9,6 +9,7 @@ build/
 *.egg-info/
 output/
 data/
+reference_datasets/
 credentials/
 .secrets/
 *.token.json
