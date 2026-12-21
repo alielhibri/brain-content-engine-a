@@ -1,107 +1,96 @@
 # Quantitative Video Style Analysis Report: `clippingmaniaa`
 
-- Generated (UTC): `2026-12-21T14:24:01.563988+00:00`
+- Generated (UTC): `2026-12-21T14:57:11.044030+00:00`
 - Schema version: `1.0.0`
 - Source URL: `https://www.youtube.com/@clippingmaniaa/shorts`
 - Format profile: `clipping`
-- Videos in manifest: `20` | Full MP4 processed: `0` | Metadata records: `20` | Transcripts analyzed: `18` | Posters collected: `20`
+- Videos in manifest: `20` | Full MP4 processed: `20` | Metadata records: `20` | Transcripts analyzed: `20` | Posters collected: `20`
 - Cohorts: popular=`15`, recent=`5`, recent_only=`5`
-- Total native frames processed: `0`
-- Access limited: `True`
-- Access note: YouTube googlevideo CDN returned HTTP 403 Forbidden (or empty stream): ERROR: unable to download video data: HTTP Error 403: Forbidden
-
-## Residential-IP Local WSL Rerun Command
-
-```bash
-python -m src.cli analyze-channel --url "https://www.youtube.com/@clippingmaniaa/shorts" --slug clippingmaniaa --popular 15 --recent 5
-```
-
-## Synthetic Ground-Truth Pipeline Validation
-
-- Status: `pass`
-- Summary: 6/6 exact on synthetic 1080p/60fps benchmark (2,280 native frames: cuts, 60fps smooth pan, slow gradual zoom, zoom punch, HUD corners, caption bands, top banner 3.2s vs 3.2s GT, LUFS, silence gaps, dead tail, Whisper CPU int8). Minor documented note: split_screen_seam_y reads 0.55 instead of 0.50 when an opaque black caption box overlays the center seam.
+- Total native frames processed: `20,582`
+- Access limited: `False`
 
 ## Cohort Comparison: Popular vs Recent
 
 | Metric | Overall Median (IQR) | Popular Median (IQR) | Recent Median (IQR) | Popular - Recent |
 | :--- | :---: | :---: | :---: | :---: |
-| Duration | 17.5s (IQR 6.2) | 16.0s (IQR 5.5) | 21.0s (IQR 11.0) | -5.0s |
-| Like-to-view ratio | 1.44% (IQR 1.18) | 1.19% (IQR 1.08) | 1.99% (IQR 0.18) | -0.80% |
+| Duration | 17.6s (IQR 6.6) | 16.4s (IQR 5.8) | 21.1s (IQR 10.7) | -4.7s |
+| Like-to-view ratio | 1.44% (IQR 1.18) | 1.19% (IQR 1.08) | 1.98% (IQR 0.17) | -0.79% |
 | Native FPS (declared/probed) | 60.0 (IQR 0.0) | 60.0 (IQR 15.0) | 60.0 (IQR 0.0) | +0.0 |
-| Cuts / min | n/a | n/a | n/a | n/a |
-| Shot duration | n/a | n/a | n/a | n/a |
-| Time to first cut | n/a | n/a | n/a | n/a |
-| Motion share: static | n/a | n/a | n/a | n/a |
-| Motion share: smooth_pan_track | n/a | n/a | n/a | n/a |
-| Motion share: zoom_punch | n/a | n/a | n/a | n/a |
-| Motion share: gradual_zoom | n/a | n/a | n/a | n/a |
-| Pan speed (smooth) | n/a | n/a | n/a | n/a |
-| Max zoom ratio | n/a | n/a | n/a | n/a |
-| Face eye-line y | n/a | n/a | n/a | n/a |
-| Face occupancy | n/a | n/a | n/a | n/a |
-| Caption band y center | n/a | n/a | n/a | n/a |
-| Caption turnover rate | n/a | n/a | n/a | n/a |
-| Top banner coverage | n/a | n/a | n/a | n/a |
-| Brightness | n/a | n/a | n/a | n/a |
-| Contrast std | n/a | n/a | n/a | n/a |
-| Saturation | n/a | n/a | n/a | n/a |
-| Words / sec | 3.03 (IQR 2.03) | 2.40 (IQR 1.75) | 3.24 (IQR 0.95) | -0.84 |
-| Words / min | 181.6 (IQR 122.0) | 144.0 (IQR 104.8) | 194.3 (IQR 57.0) | -50.3 |
-| Active speaking WPS | 2.69 (IQR 1.58) | 2.22 (IQR 1.48) | 2.99 (IQR 1.09) | -0.77 |
-| Opening 3s WPS | 3.50 (IQR 2.25) | 3.00 (IQR 2.33) | 4.67 (IQR 1.00) | -1.67 |
-| Time to first word | 0.00s (IQR 0.14) | 0.00s (IQR 0.00) | 0.14s (IQR 0.10) | -0.14s |
-| Transcript dead tail | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | +0.00s |
-| Max speech pause | 0.61s (IQR 1.28) | 0.82s (IQR 1.30) | 0.56s (IQR 0.06) | +0.26s |
-| Sentence length | 5.2 words (IQR 2.9) | 4.5 words (IQR 2.5) | 6.5 words (IQR 1.5) | -2.0 words |
-| Max audio silence gap | n/a | n/a | n/a | n/a |
-| Audio dead tail | n/a | n/a | n/a | n/a |
-| Integrated loudness | n/a | n/a | n/a | n/a |
-| True peak | n/a | n/a | n/a | n/a |
-| Speech-to-BG ratio | n/a | n/a | n/a | n/a |
-| Time to first escalation | n/a | n/a | n/a | n/a |
+| Cuts / min | 35.1 (IQR 15.6) | 33.3 (IQR 17.9) | 37.1 (IQR 0.2) | -3.9 |
+| Shot duration | 1.31s (IQR 0.51) | 1.45s (IQR 0.46) | 1.15s (IQR 0.17) | +0.30s |
+| Time to first cut | 1.20s (IQR 0.78) | 1.27s (IQR 1.08) | 1.13s (IQR 1.17) | +0.13s |
+| Motion share: static | 0.0% (IQR 8.5) | 0.0% (IQR 15.1) | 0.2% (IQR 5.0) | -0.2% |
+| Motion share: smooth_pan_track | 22.3% (IQR 19.0) | 23.1% (IQR 19.1) | 21.6% (IQR 12.5) | +1.5% |
+| Motion share: zoom_punch | 43.5% (IQR 38.8) | 37.5% (IQR 40.4) | 61.6% (IQR 25.1) | -24.1% |
+| Motion share: gradual_zoom | 12.9% (IQR 24.7) | 17.1% (IQR 25.7) | 12.2% (IQR 13.6) | +5.0% |
+| Pan speed (smooth) | 60.0 px/s (IQR 119.7) | 59.8 px/s (IQR 97.2) | 218.5 px/s (IQR 229.0) | -158.7 px/s |
+| Max zoom ratio | 1.17x (IQR 0.39) | 1.11x (IQR 0.34) | 1.42x (IQR 0.43) | -0.30x |
+| Face eye-line y | 32.5% (IQR 12.3) | 28.7% (IQR 9.2) | 42.2% (IQR 14.8) | -13.5% |
+| Face occupancy | 9.97% (IQR 5.28) | 9.90% (IQR 3.54) | 11.96% (IQR 20.51) | -2.06% |
+| Caption band y center | 50.8% (IQR 9.6) | 56.2% (IQR 10.2) | 50.0% (IQR 0.0) | +6.2% |
+| Caption turnover rate | 0.00 Hz (IQR 0.15) | 0.00 Hz (IQR 0.81) | 0.00 Hz (IQR 0.00) | +0.00 Hz |
+| Top banner coverage | 0.0% (IQR 0.0) | 0.0% (IQR 0.0) | 0.0% (IQR 0.0) | +0.0% |
+| Brightness | 101.6 (IQR 44.6) | 99.8 (IQR 44.7) | 138.3 (IQR 39.8) | -38.5 |
+| Contrast std | 62.2 (IQR 14.9) | 62.0 (IQR 21.3) | 62.5 (IQR 10.2) | -0.5 |
+| Saturation | 86.3 (IQR 35.5) | 87.4 (IQR 28.8) | 71.9 (IQR 45.9) | +15.5 |
+| Words / sec | 2.88 (IQR 2.35) | 1.61 (IQR 2.33) | 3.50 (IQR 1.02) | -1.89 |
+| Words / min | 172.9 (IQR 140.9) | 96.8 (IQR 139.9) | 209.9 (IQR 61.2) | -113.1 |
+| Active speaking WPS | 3.27 (IQR 1.90) | 2.96 (IQR 1.96) | 4.10 (IQR 0.57) | -1.14 |
+| Opening 3s WPS | 3.50 (IQR 1.83) | 3.33 (IQR 1.67) | 4.67 (IQR 1.00) | -1.33 |
+| Time to first word | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | +0.00s |
+| Transcript dead tail | 0.71s (IQR 5.42) | 0.66s (IQR 8.38) | 0.76s (IQR 1.42) | -0.10s |
+| Max speech pause | 0.67s (IQR 2.12) | 1.54s (IQR 2.23) | 0.50s (IQR 0.08) | +1.04s |
+| Sentence length | 6.5 words (IQR 6.8) | 5.0 words (IQR 3.0) | 10.0 words (IQR 61.0) | -5.0 words |
+| Max audio silence gap | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | +0.00s |
+| Audio dead tail | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | +0.00s |
+| Integrated loudness | -13.8 LUFS (IQR 5.6) | -13.3 LUFS (IQR 4.7) | -17.7 LUFS (IQR 5.2) | +4.4 LUFS |
+| True peak | 0.0 dBFS (IQR 1.1) | 0.0 dBFS (IQR 0.6) | 0.4 dBFS (IQR 4.4) | -0.4 dBFS |
+| Speech-to-BG ratio | 2.1 dB (IQR 6.5) | 2.8 dB (IQR 5.2) | 1.5 dB (IQR 7.3) | +1.3 dB |
+| Time to first escalation | 2.50s (IQR 6.75) | 2.50s (IQR 7.00) | 4.50s (IQR 2.50) | -2.00s |
 
 ## Categorical Distributions (Overall)
 
-- Caption detected rate (full MP4s only): `None`
-- Top banner detected rate (full MP4s only): `None`
-- HUD zone frequency (full MP4s only): `{}`
-- Dominant motion classes (full MP4s only): `{}`
-- Vertical framing rules (full MP4s only): `{}`
-- Two-person strategies (full MP4s only): `{}`
-- Ending styles (audio waveforms only): `{}`
-- Transcript sources: `{"sidecar_subtitles": 18, "none": 2}`
-- Opening pattern tags: `{"exclamatory_or_interrupt": 8, "direct_address_or_pov": 14, "mid_action_pronoun_open": 1, "question": 9, "number_or_stakes": 2, "statement_open": 1}`
-- Detected audio languages: `{"en": 14, "en-US": 4}`
+- Caption detected rate (full MP4s only): `1.0`
+- Top banner detected rate (full MP4s only): `0.0`
+- HUD zone frequency (full MP4s only): `{"bottom_left": 0.85, "bottom_right": 0.9, "left_strip": 1.0, "right_strip": 1.0, "top_left": 0.9, "top_right": 1.0}`
+- Dominant motion classes (full MP4s only): `{"smooth_pan_track": 5, "zoom_punch": 12, "gradual_zoom": 3}`
+- Vertical framing rules (full MP4s only): `{"upper_quarter_headroom_tight": 6, "upper_third_rule": 11, "lower_half": 1, "center_frame": 2}`
+- Two-person strategies (full MP4s only): `{"hard_cut_switching": 16, "single_subject": 2, "stacked_split_screen": 2}`
+- Ending styles (audio waveforms only): `{"abrupt_high_energy_cut": 15, "punchline_cut": 5}`
+- Transcript sources: `{"faster_whisper": 20}`
+- Opening pattern tags: `{"exclamatory_or_interrupt": 8, "direct_address_or_pov": 15, "question": 8, "mid_action_pronoun_open": 3, "number_or_stakes": 2, "statement_open": 1}`
+- Detected audio languages: `{"en": 20}`
 
 ## Per-Video Quantitative Telemetry
 
-| video_id | Cohort | Views | Likes | Dur | FPS | WPM | Open3s WPS | TTFW | DeadTail | Pixel/LUFS | Hook Text (VTT) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `eUFkorW-1kk` | popular | 25,498,841 | 191,286 | 14.0s | 60 | 150 | 3.33 | 0.00s | 0.00s | n/a (403) | I am getting a little fat. Oh my gosh, yeah. Look how fat I |
-| `9wXnmr7UCZk` | popular | 23,899,992 | 244,253 | 16.0s | 60 | 34 | 0.00 | 6.00s | 4.92s | n/a (403) | - |
-| `ZSUFoSfCAYI` | popular | 12,038,509 | 62,299 | 18.0s | 60 | 83 | 2.33 | 0.00s | 0.00s | n/a (403) | Look what I finally got. PUT IT ON. |
-| `MQFyJ1dRPxk` | popular | 7,813,223 | 150,626 | 12.0s | 30 | n/a | n/a | n/a | n/a | n/a (403) | - |
-| `fTOI-lz3kTQ` | popular | 7,275,913 | 133,752 | 26.0s | 30 | 55 | 2.00 | 0.00s | 0.00s | n/a (403) | I believe this is a Nike |
-| `6uz7QU-vFEA` | popular | 5,276,184 | 36,611 | 20.0s | 60 | 144 | 1.33 | 0.00s | 0.00s | n/a (403) | Say 7. Say 7? Say 7? |
-| `MKA11NptYVw` | popular | 4,791,085 | 67,298 | 17.0s | 60 | 81 | 0.00 | 3.84s | 0.00s | n/a (403) | - |
-| `EbtletUMbb8` | popular | 4,220,998 | 48,637 | 14.0s | 60 | 210 | 3.00 | 0.00s | 0.00s | n/a (403) | Oh, like for the real big game? I'm trying. We got the weed, |
-| `HNf-n7P8QTw` | popular | 2,735,114 | 23,401 | 16.0s | 60 | 289 | 4.33 | 0.00s | 0.00s | n/a (403) | This guy legend, bro. You're so big in Brazil, bro. You don' |
-| `3UUz31GkGEo` | popular | 2,633,727 | 75,560 | 20.0s | 60 | 186 | 3.67 | 0.00s | 0.00s | n/a (403) | So, wait. Let me get this straight. All this started because |
-| `NnbyyCOxLmQ` | popular | 2,474,749 | 11,355 | 19.0s | 30 | 50 | 0.33 | 1.16s | 5.84s | n/a (403) | Hey. |
-| `HWtCpg9n3AQ` | popular | 2,246,414 | 33,217 | 14.0s | 60 | n/a | n/a | n/a | n/a | n/a (403) | - |
-| `jZpuL8-6D3M` | popular | 2,031,325 | 65,035 | 25.0s | 60 | 86 | 4.33 | 0.00s | 0.00s | n/a (403) | Wait, wait, wait. What do you mean no? You don't like that?  |
-| `10v8F19bN5I` | popular | 1,374,489 | 16,311 | 13.0s | 60 | 180 | 3.00 | 0.00s | 0.00s | n/a (403) | Anna, did you uh pre-order me GTA 6 already? No, do you want |
-| `MeWcC6fm3tY` | popular | 1,317,394 | 27,879 | 16.0s | 30 | 266 | 5.00 | 0.00s | 0.00s | n/a (403) | I'm in your city. What you doing? I know you be busy. If you |
-| `QFvxSBE7gMI` | recent | 27,298 | 542 | 19.0s | 60 | 183 | 5.33 | 0.00s | 0.00s | n/a (403) | What do you want for Christmas? You got a pen and paper out? |
-| `GS4wyEBocDs` | recent | 49,211 | 1,387 | 37.0s | 60 | 242 | 4.33 | 0.18s | 0.00s | n/a (403) | They all came up to me and was like, yo, I don't know how yo |
-| `C1vPpXxLnuE` | recent | 210,382 | 1,683 | 13.0s | 60 | 185 | 4.67 | 0.04s | 0.00s | n/a (403) | What up with this whole setup? How does this work? I have tw |
-| `--gr-GKiEqM` | recent | 7,960 | 155 | 30.0s | 60 | 262 | 5.67 | 0.14s | 0.00s | n/a (403) | Why the are you telling me you're an artist and you're not a |
-| `HaFKjBM4kzE` | recent | 35,497 | 756 | 21.0s | 60 | 194 | 4.33 | 0.14s | 0.00s | n/a (403) | Yo, can I tell y'all this crazy ass story? Do y'all know my  |
+| video_id | Cohort | Views | Dur | Frames | FPS | Cuts/m | Dom. Motion | Face 0/1/2+ | Cap y% | WPM | MaxSil | LUFS | HUD |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `eUFkorW-1kk` | popular | 25,516,413 | 13.7s | 822 | 60.0 | 30.7 | smooth_pan_track | 0.06/0.51/0.43 | 45% | 209 | 0.31s | -12.8 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `9wXnmr7UCZk` | popular | 23,900,016 | 15.4s | 927 | 60.0 | 27.2 | smooth_pan_track | 0.49/0.47/0.04 | 60% | 19 | 0.00s | -15.9 | top_right,left_strip,right_strip |
+| `ZSUFoSfCAYI` | popular | 12,038,860 | 18.0s | 1082 | 60.0 | 33.3 | zoom_punch | 0.45/0.37/0.18 | 52% | 90 | 0.00s | -10.9 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `MQFyJ1dRPxk` | popular | 7,813,223 | 12.3s | 370 | 30.0 | 34.0 | gradual_zoom | 0.13/0.52/0.35 | 50% | 97 | 0.00s | -11.8 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `fTOI-lz3kTQ` | popular | 7,275,913 | 25.6s | 767 | 30.0 | 28.2 | zoom_punch | 0.27/0.56/0.17 | 50% | 44 | 0.00s | -9.5 | top_right,bottom_left,left_strip,right_strip |
+| `6uz7QU-vFEA` | popular | 5,276,186 | 20.0s | 1199 | 60.0 | 81.1 | zoom_punch | 0.03/0.35/0.62 | 67% | 192 | 0.00s | -15.7 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `MKA11NptYVw` | popular | 4,791,086 | 17.2s | 1033 | 60.0 | 27.9 | zoom_punch | 0.57/0.38/0.05 | 56% | 76 | 0.00s | -13.9 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `EbtletUMbb8` | popular | 4,221,017 | 13.6s | 814 | 60.0 | 53.1 | gradual_zoom | 0.04/0.35/0.60 | 60% | 278 | 0.00s | -7.2 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `HNf-n7P8QTw` | popular | 2,735,116 | 16.4s | 982 | 60.0 | 58.6 | zoom_punch | 0.05/0.48/0.48 | 61% | 270 | 0.00s | -14.7 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `3UUz31GkGEo` | popular | 2,633,727 | 20.2s | 1215 | 60.0 | 50.4 | zoom_punch | 0.03/0.41/0.56 | 59% | 174 | 0.00s | -26.3 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `NnbyyCOxLmQ` | popular | 2,474,749 | 19.2s | 577 | 30.0 | 25.0 | zoom_punch | 0.09/0.24/0.67 | 43% | 9 | 0.00s | -13.3 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `HWtCpg9n3AQ` | popular | 2,246,414 | 13.9s | 836 | 60.0 | 30.1 | smooth_pan_track | 0.33/0.49/0.19 | 56% | 43 | 0.00s | -9.4 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `jZpuL8-6D3M` | popular | 2,031,327 | 24.9s | 1495 | 60.0 | 36.1 | smooth_pan_track | 0.14/0.43/0.43 | 54% | 77 | 0.00s | -14.3 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `10v8F19bN5I` | popular | 1,374,489 | 13.2s | 794 | 60.0 | 27.2 | zoom_punch | 0.15/0.48/0.37 | 50% | 172 | 0.00s | -10.2 | top_left,top_right,bottom_right,left_strip,right_strip |
+| `MeWcC6fm3tY` | popular | 1,317,394 | 15.9s | 478 | 30.0 | 41.4 | gradual_zoom | 0.00/0.72/0.28 | 63% | 259 | 0.00s | -24.4 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `QFvxSBE7gMI` | recent | 28,363 | 19.3s | 1159 | 60.0 | 37.3 | zoom_punch | 0.15/0.51/0.34 | 50% | 180 | 0.00s | -21.5 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `GS4wyEBocDs` | recent | 49,213 | 36.6s | 2194 | 60.0 | 21.3 | zoom_punch | 0.10/0.33/0.57 | 50% | 241 | 0.00s | -18.8 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `C1vPpXxLnuE` | recent | 210,411 | 12.9s | 775 | 59.9 | 37.1 | zoom_punch | 0.05/0.20/0.75 | 50% | 152 | 0.00s | -7.3 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
+| `--gr-GKiEqM` | recent | 7,965 | 30.0s | 1799 | 60.0 | 58.0 | zoom_punch | 0.21/0.39/0.41 | 50% | 275 | 0.00s | -13.6 | top_left,top_right,bottom_right,left_strip,right_strip |
+| `HaFKjBM4kzE` | recent | 35,500 | 21.1s | 1264 | 60.0 | 37.0 | smooth_pan_track | 0.38/0.24/0.38 | 50% | 210 | 0.43s | -17.7 | top_left,top_right,bottom_left,bottom_right,left_strip,right_strip |
 
 ## Visual Inspection & Cross-Verification
 
 - Status: `completed`
 - Scope: `public_poster_thumbnails_11_videos_and_synthetic_1080p_benchmark_mp4_blocked_403`
+- Warning: visual_inspection_notes.json predates full MP4 decoding; re-inspect generated 2-second contact sheets and update visual_inspection_notes.json.
 - Inspected videos: `11`
 - Inspected artifact files: `18`
 - Files inspected:
@@ -152,17 +141,17 @@ python -m src.cli analyze-channel --url "https://www.youtube.com/@clippingmaniaa
 
 | Priority | Dimension | Engine A Current | Popular Target | Recent Target | Code Change |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| P0 | Clip Duration | 25-55s | 16.0s (IQR 5.5, n=15) | 21.0s (IQR 11.0, n=5) | Lower min_clip_duration_sec to 12.0s and max_clip_duration_sec to 26.0s in clipping campaigns/*.json and src/config.py (popular median 16.0s < current 25s min). |
+| P0 | Clip Duration | 25-55s | 16.4s (IQR 5.8, n=15) | 21.1s (IQR 10.7, n=5) | Lower min_clip_duration_sec to 12.3s and max_clip_duration_sec to 25.6s in clipping campaigns/*.json and src/config.py (popular median 16.4s < current 25s min). |
 | P0 | Output Frame Rate (FPS) | 30 fps hardcoded in ffmpeg_renderer.py | 60 fps (IQR 15, n=15) | 60 fps (IQR 0, n=5) | Parameterize fps=30 -> target_fps=60 in src/renderers/ffmpeg_renderer.py and CampaignConfig (channel popular median 60 fps). |
-| P1 | Opening 3s Hook Density & Lead-In | Unconstrained (follows raw transcript clip start) | 3.00 WPS (IQR 2.33, n=13) | 4.67 WPS (IQR 1.00, n=5) | Require time_to_first_word_sec <= 0.15s, dead_tail_sec <= 0.10s, and rank candidates by opening_3s_wps >= 3.00 in src/ideate.py. |
-| P1 | Cut Cadence (cuts/min) | ~source cuts + hard piecewise crop (min_hold=1.5s) | n/a | n/a | Tune stabilize_camera_timeline min_hold_sec and shot-selection density in src/renderers/ffmpeg_renderer.py. |
-| P1 | Smooth Pan / Camera Tracking Share | hard_cut_piecewise_crop_only (easing=False) | n/a | n/a | Replace step-function if(lt(t,T),x0,x1) crop with eased linear/smoothstep crop expression when subject drifts. |
-| P1 | Caption Vertical Band (y center) | 74.5-79.2% (MarginV=400px) | 48-61% frame height (directly on center seam in 50/50 split-screens) (visual, 11 frames; MP4 automated pending) | 48-61% frame height (directly on center seam in 50/50 split-screens) (visual, 11 frames; MP4 automated pending) | Add center Alignment=5 (MarginV~900px or centered y=50%) preset to src/subtitles.py. |
-| P1 | Top Hook Banner Coverage | y=7.6-21.1%, 3.0s fixed | Not observed on any of the 20 @clippingmaniaa poster frames (0/20) (visual; MP4 automated pending) | Not observed on any of the 20 @clippingmaniaa poster frames (0/20) (visual; MP4 automated pending) | Add enable_top_hook_banner: bool = False option for clipping campaigns in CampaignConfig + FFmpegRenderer. |
-| P2 | Speech Pacing (WPM) | Unconstrained (follows raw source clip) | 144.0 WPM (IQR 104.8, n=13) | 194.3 WPM (IQR 57.0, n=5) | Score/rank candidate clips by opening_3s_wps and active_speaking_wps in src/ideate.py prompt criteria. |
-| P1 | Max Silence Gap | QA limit 2.0s, no auto-trim | n/a | n/a | Tighten QA max_silence_gap_sec in src/qa.py and add dead-air jump-cut trimming prior to FFmpeg render. |
-| P0 | Integrated Loudness (LUFS) | Unnormalized pass-through (QA min -42.0 LUFS) | n/a | n/a | Add FFmpeg loudnorm=I=-14:TP=-1.0:LRA=7 (or channel median LUFS) in src/renderers/ffmpeg_renderer.py audio chain. |
-| P1 | True Peak (dBFS) | No limiter/true-peak cap | n/a | n/a | Pair loudnorm with TP cap and verify true_peak_dbfs <= -0.5 in src/qa.py. |
-| P2 | Primary Face Eye-Line (y%) | No vertical crop offset (y=0 full height) | n/a | n/a | Add vertical eye-line framing target in build_podcast_smart_filtergraph / streamer_split. |
-| P2 | HUD / Chat Zone Masking | No HUD/chat masking (full source corner pass-through) | Yes on MQFyJ1dRPxk (top-right approx x=62%-100%, y=0%-33% with viewer count overlay below chat) (visual; MP4 automated pending) | Yes on MQFyJ1dRPxk (top-right approx x=62%-100%, y=0%-33% with viewer count overlay below chat) (visual; MP4 automated pending) | Add optional corner crop/mask box in CampaignConfig to exclude scrolling chat/HUD overlays. |
+| P1 | Opening 3s Hook Density & Lead-In | Unconstrained (follows raw transcript clip start) | 3.33 WPS (IQR 1.67, n=15) | 4.67 WPS (IQR 1.00, n=5) | Require time_to_first_word_sec <= 0.15s, dead_tail_sec <= 0.10s, and rank candidates by opening_3s_wps >= 3.33 in src/ideate.py. |
+| P1 | Cut Cadence (cuts/min) | ~source cuts + hard piecewise crop (min_hold=1.5s) | 33.3 cpm (IQR 17.9, n=15) | 37.1 cpm (IQR 0.2, n=5) | Tune stabilize_camera_timeline min_hold_sec and shot-selection density in src/renderers/ffmpeg_renderer.py. |
+| P1 | Smooth Pan / Camera Tracking Share | hard_cut_piecewise_crop_only (easing=False) | 23.1% (IQR 19.1, n=15) | 21.6% (IQR 12.5, n=5) | Replace step-function if(lt(t,T),x0,x1) crop with eased linear/smoothstep crop expression when subject drifts. |
+| P1 | Caption Vertical Band (y center) | 74.5-79.2% (MarginV=400px) | 56.2% (IQR 10.2, n=15) | 50.0% (IQR 0.0, n=5) | Calibrate PLATFORM_SAFE_MARGINS[YOUTUBE_SHORTS]['margin_v'] and alignment in src/subtitles.py. |
+| P1 | Top Hook Banner Coverage | y=7.6-21.1%, 3.0s fixed | 0.0% (IQR 0.0, n=15) | 0.0% (IQR 0.0, n=5) | Make hook banner duration, y-position, and optional disable configurable in CampaignConfig + FFmpegRenderer. |
+| P2 | Speech Pacing (WPM) | Unconstrained (follows raw source clip) | 96.8 WPM (IQR 139.9, n=15) | 209.9 WPM (IQR 61.2, n=5) | Score/rank candidate clips by opening_3s_wps and active_speaking_wps in src/ideate.py prompt criteria. |
+| P1 | Max Silence Gap | QA limit 2.0s, no auto-trim | 0.00s (IQR 0.00, n=15) | 0.00s (IQR 0.00, n=5) | Tighten QA max_silence_gap_sec in src/qa.py and add dead-air jump-cut trimming prior to FFmpeg render. |
+| P0 | Integrated Loudness (LUFS) | Unnormalized pass-through (QA min -42.0 LUFS) | -13.3 LUFS (IQR 4.7, n=15) | -17.7 LUFS (IQR 5.2, n=5) | Add FFmpeg loudnorm=I=-14:TP=-1.0:LRA=7 (or channel median LUFS) in src/renderers/ffmpeg_renderer.py audio chain. |
+| P1 | True Peak (dBFS) | No limiter/true-peak cap | 0.0 dBFS (IQR 0.6, n=15) | 0.4 dBFS (IQR 4.4, n=5) | Pair loudnorm with TP cap and verify true_peak_dbfs <= -0.5 in src/qa.py. |
+| P2 | Primary Face Eye-Line (y%) | No vertical crop offset (y=0 full height) | 28.7% (IQR 9.2, n=15) | 42.2% (IQR 14.8, n=5) | Add vertical eye-line framing target in build_podcast_smart_filtergraph / streamer_split. |
+| P2 | HUD / Chat Zone Masking | No HUD/chat masking (full source corner pass-through) | left_strip, right_strip, top_right, bottom_right, top_left, bottom_left | left_strip, right_strip, top_right, bottom_right, top_left, bottom_left | Add optional corner crop/mask box in CampaignConfig to exclude scrolling chat/HUD overlays. |
 | P1 | Caption Typography & Chunking (Visual) | DejaVu Sans 74px, 2-3 words uppercase, gold active highlight | 1-word bold yellow uppercase (thick black outline, no box), centered at y~48%-61% (single-frame posters only; pop animation unverified without MP4) | 1-word bold yellow uppercase (thick black outline, no box), centered at y~48%-61% (single-frame posters only; pop animation unverified without MP4) | Update chunk_words max_words=1, primary yellow &H0000E5FF&, thick black outline, and center Alignment=5 in src/subtitles.py. |
