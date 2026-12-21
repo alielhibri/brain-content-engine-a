@@ -38,12 +38,20 @@ src/
 ├── research/
 │   ├── youtube_outliers.py       # Official YouTube Data API v3 Shorts outlier tracker + persisted daily quota cap
 │   └── reel_inbox.py             # Reel Inbox JSON/Markdown importer (UNTRUSTED_EXTERNAL_DATA sanitizer)
+├── analysis/
+│   ├── models.py                 # Pydantic v2 schemas for manifest, vision, audio, rulebook & visual inspection
+│   ├── collector.py              # YouTube Shorts Popular+Recent collector (official chip continuation) + local dir
+│   ├── vision.py                 # 100% native-frame in-memory cuts, LK+Farneback motion, Haar faces, HUD, captions, color
+│   ├── audio_script.py           # FFmpeg LUFS/true-peak/silence + PCM faster-whisper CPU int8 + VTT-only fallback
+│   ├── engine_a_baseline.py      # Clipping-specific Engine A defaults & numeric upgrade target spec
+│   ├── rulebook.py               # Cohort comparator (Popular vs Recent), style_rulebook.json, REPORT.md, CONTEXT.md
+│   └── runner.py                 # End-to-end orchestrator, per-video caching & compact contact sheet export
 ├── web/
 │   ├── app.py                    # FastAPI control room, BRAIN_UI_TOKEN auth, path guards, HTTP Range 206 streaming
 │   ├── templates/                # Editorial charcoal/ink Jinja2 views (overview, run_detail, research, ledger, login)
 │   └── static/                   # Mobile-first (390x844) CSS & vanilla JS (styles.css, app.js)
 ├── ingest.py / ideate.py / subtitles.py / qa.py / manifest.py / pipeline.py
-└── cli.py                        # CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research|serve>
+└── cli.py                        # CLI entrypoint: python -m src.cli <run|generate-short|generate-physics|publish|research|serve|critique|analyze-channel>
 
 templates/                        # Engine B swappable niche templates
 ├── tech_ai.json                  # Dark UI callout cards, comparison bullets, affiliate disclosure
@@ -230,15 +238,37 @@ python -m src.cli serve \
 
 ---
 
+## Reusable Quantitative Video Style Analysis (`analyze-channel`)
+
+Format-agnostic native-frame video analysis engine (`src/analysis/`) for reverse-engineering reference YouTube Shorts channels (`@clippingmaniaa/shorts`, future `@RicksClips3000`, `@Satisfying_Shape5/shorts`) or offline local `.mp4` directories without dumping raw frames to disk.
+
+```bash
+# Analyze a YouTube Shorts channel (15 most popular + 5 most recent, polite sleep interval)
+python -m src.cli analyze-channel \
+  --url "https://www.youtube.com/@clippingmaniaa/shorts" \
+  --slug clippingmaniaa \
+  --popular 15 --recent 5
+
+# Analyze an offline local directory of .mp4 files (optional sidecar dataset_manifest.json + .vtt)
+python -m src.cli analyze-channel \
+  --local-dir /path/to/videos \
+  --slug my_format \
+  --format-profile generic
+```
+
+- **Outputs committed under `analysis/<slug>/`:** `style_rulebook.json`, `REPORT.md`, `CONTEXT.md` (`<= 150` lines), and compact sample PNG contact sheets (`contact_sheets/`).
+- **Raw media stays gitignored:** downloaded `.mp4` files, `.vtt` captions, poster frames, per-video metrics cache, and full-res inspection PNGs live in `reference_datasets/<slug>/`.
+- **No anti-bot bypassing:** if `googlevideo.com` blocks a cloud VM IP with HTTP 403 or a bot-check/sign-in gate, MP4 downloads stop cleanly and the command collects public metadata, original `.vtt` transcripts, and poster frames honestly with `access_limited: true`. Run the same command locally on a residential IP to complete full pixel/waveform analysis.
+
+---
+
 ## Verified Test Results & Measured Render Times
 
 Executed with `pytest -q` on Ubuntu 24.04 (CPU-only `libx264 -preset veryfast`, `nice -n 19`, `local_cpu_slots=1`):
 
-- **Full Test Suite:** **`90 passed`** (100% pass, zero failures across all 4 Goals + audit regression tests)
-  - Engine A core + audit hardening + 120s synthetic `2x3` end-to-end render: **27 passed**
-  - Goal 2 official publishing adapters + audit hardening + outlier research & Reel Inbox sanitization: **27 passed**
-  - Goal 3 commercial-safe TTS layer + Engine B + Engine C + Goal 3 audit hardening: **21 passed**
-  - Goal 4 Tailscale Web Review Gallery + security/reliability audit hardening (`BRAIN_UI_TOKEN` auth, CSRF & Origin guards, symlink/path-traversal blocking, XSS escaping & CSP, HTTP `Range` 206 streaming + edge cases, SQLite human reviews + rejection reasons, manual commercial gates + EUR/USD revenue, QA + human-approval + dry-run publish enforcement): **15 passed** (plus fresh isolated-venv `pip install -e .` and 5-step cross-module live smoke test across Engines A/B/C, Research, and authenticated `serve`)
+- **Full Test Suite:** **`122 passed`** (100% pass, zero failures across existing 113 tests + 9 ground-truth and regression `src/analysis/` tests)
+  - Existing Engines A/B/C, TTS, Publish, Research, Critic, Audit Fixes & Web UI: **113 passed**
+  - Reusable Channel Style Analyzer (`tests/test_channel_analyzer.py`): **9 passed** (synthetic ground-truth cuts, 20 px/s smooth pan, 1.15x gradual zoom, static control, face trajectory + Haar cascade loading, `top_right` HUD flicker, caption vertical band, -16 LUFS + exact 1.5s silence gap, view-count parser & Popular/Recent dedup, degraded metadata/VTT zero-pollution, visual cross-verification regressions, profile isolation & opening pattern tags, and offline CLI E2E)
 
 ### Measured End-to-End CPU Render Times (1080x1920 30fps H.264/AAC)
 

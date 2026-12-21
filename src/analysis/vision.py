@@ -605,7 +605,7 @@ def _detect_split_screen_seam(work_bgr: np.ndarray, work_gray: np.ndarray) -> fl
 def _compute_caption_and_banner_metrics(
     row_turnover_samples: list[np.ndarray],
     row_stroke_samples: list[np.ndarray],
-    col_turnover_samples: list[np.ndarray],
+    grid_turnover_samples: list[np.ndarray],
     sample_hz: float,
     duration_sec: float,
 ) -> dict[str, Any]:
@@ -633,11 +633,6 @@ def _compute_caption_and_banner_metrics(
         np.stack(row_turnover_samples, axis=0)
         if row_turnover_samples
         else np.zeros((1, n_rows), dtype=np.float32)
-    )
-    col_turns = (
-        np.stack(col_turnover_samples, axis=0)
-        if col_turnover_samples
-        else np.zeros((1, 32), dtype=np.float32)
     )
 
     # Dynamic caption band in y in [0.32, 0.92]
@@ -674,25 +669,42 @@ def _compute_caption_and_banner_metrics(
             changes = int(np.sum(band_turn_t >= max(0.02, float(np.median(band_turn_t)) * 1.8)))
             out["caption_change_hz"] = round(changes / max(duration_sec, 0.5), 2)
 
-        # Horizontal safe span from turnover activity
-        col_mean = np.mean(col_turns, axis=0)
-        if float(np.max(col_mean)) > 0.0:
-            col_thresh = float(np.max(col_mean)) * 0.25
-            active_cols = np.where(col_mean >= col_thresh)[0]
-            if active_cols.size > 0:
-                out["caption_x_min_pct"] = round(float(active_cols[0]) / 32.0, 3)
-                out["caption_x_max_pct"] = round(float(active_cols[-1] + 1) / 32.0, 3)
+        # Horizontal safe span from turnover activity scoped strictly to detected caption rows
+        if grid_turnover_samples:
+            grid_stack = np.stack(grid_turnover_samples, axis=0)  # (T, 64, 32)
+            col_mean = np.mean(grid_stack[:, lo : hi + 1, :], axis=(0, 1))
+            if float(np.max(col_mean)) > 0.0:
+                col_thresh = float(np.max(col_mean)) * 0.25
+                active_cols = np.where(col_mean >= col_thresh)[0]
+                if active_cols.size > 0:
+                    out["caption_x_min_pct"] = round(float(active_cols[0]) / 32.0, 3)
+                    out["caption_x_max_pct"] = round(float(active_cols[-1] + 1) / 32.0, 3)
 
-    # Persistent top banner in y in [0.02, 0.30] (high stroke density, low turnover)
+    # Persistent top banner in y in [0.02, 0.30] (high stroke density exceeding mid-body background, low turnover)
     tb_lo = max(1, int(0.02 * n_rows))
     tb_hi = int(0.30 * n_rows)
     tb_stroke = mean_stroke[tb_lo:tb_hi]
     tb_turn = mean_turn[tb_lo:tb_hi]
-    # Static/semi-static high-contrast banner rows
-    static_banner_mask = (tb_stroke >= 0.06) & (tb_turn <= tb_stroke * 0.45)
-    if np.any(static_banner_mask):
-        idx_arr = np.where(static_banner_mask)[0] + tb_lo
-        row_active_t = np.mean(strokes[:, idx_arr] >= 0.05, axis=1)
+    body_med = float(np.median(mean_stroke[int(0.32 * n_rows) : int(0.68 * n_rows)]))
+    full_mask = (tb_stroke >= max(0.08, body_med * 1.5 + 0.02)) & (tb_turn <= tb_stroke * 0.45)
+
+    # Also inspect the opening ~4.0s window so a 2-4s opening hook banner on a 15-60s Short is detected
+    open_n = min(n_t, max(6, int(round(sample_hz * 4.0))))
+    open_stroke = np.mean(strokes[:open_n], axis=0)
+    open_turn_n = min(turnovers.shape[0], max(1, open_n - 1))
+    open_turn = np.mean(turnovers[:open_turn_n], axis=0)
+    open_body_med = float(np.median(open_stroke[int(0.32 * n_rows) : int(0.68 * n_rows)]))
+    open_tb_stroke = open_stroke[tb_lo:tb_hi]
+    open_tb_turn = open_turn[tb_lo:tb_hi]
+    open_mask = (open_tb_stroke >= max(0.08, open_body_med * 1.5 + 0.02)) & (
+        open_tb_turn <= open_tb_stroke * 0.45
+    )
+
+    chosen_mask = full_mask if int(np.count_nonzero(full_mask)) >= 2 else open_mask
+    if int(np.count_nonzero(chosen_mask)) >= 2:
+        idx_arr = np.where(chosen_mask)[0] + tb_lo
+        row_thresh = max(0.06, body_med * 1.3 + 0.01)
+        row_active_t = np.mean(strokes[:, idx_arr] >= row_thresh, axis=1)
         banner_present = row_active_t >= 0.65
         banner_dur = float(np.sum(banner_present)) / max(sample_hz, 1.0)
         if banner_dur >= 1.5:
@@ -700,7 +712,7 @@ def _compute_caption_and_banner_metrics(
             out["top_banner_y_min_pct"] = round(int(idx_arr[0]) / float(n_rows), 3)
             out["top_banner_y_max_pct"] = round(int(idx_arr[-1] + 1) / float(n_rows), 3)
             out["top_banner_duration_sec"] = round(banner_dur, 2)
-            out["top_banner_coverage_ratio"] = round(banner_dur / max(duration_sec, 0.5), 3)
+            out["top_banner_coverage_ratio"] = round(min(1.0, banner_dur / max(duration_sec, 0.5)), 3)
 
     return out
 
@@ -842,7 +854,7 @@ def analyze_video_vision(
     prev_stroke_mask: np.ndarray | None = None
     row_stroke_samples: list[np.ndarray] = []
     row_turnover_samples: list[np.ndarray] = []
-    col_turnover_samples: list[np.ndarray] = []
+    grid_turnover_samples: list[np.ndarray] = []
     morph_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     box5_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
 
@@ -959,7 +971,12 @@ def analyze_video_vision(
 
                 # Track strongest instantaneous cut candidate for before/after visual artifacts
                 comp_score = 0.45 * h_d + 0.40 * s_d + 0.15 * min(1.0, mad * 2.5)
-                if save_artifacts and comp_score > strongest_cut_score and h_d >= 0.22 and s_d >= 0.25:
+                is_cut_candidate = (
+                    (h_d >= 0.22 and s_d >= 0.25)
+                    or (h_d >= 0.42 and mad >= 0.07)
+                    or (s_d >= 0.52 and mad >= 0.12)
+                )
+                if save_artifacts and comp_score > strongest_cut_score and is_cut_candidate:
                     strongest_cut_score = comp_score
                     strongest_cut_idx = frame_idx
                     if prev_full_bgr is not None:
@@ -981,7 +998,7 @@ def analyze_video_vision(
                 hud_pair_count += 1
 
                 # Multi-frame anchor transform every ~0.5s (reset on strong cut jump)
-                is_probable_cut = comp_score > 0.35 and h_d >= 0.22 and s_d >= 0.25
+                is_probable_cut = comp_score > 0.35 and is_cut_candidate
                 if is_probable_cut:
                     anchor_idx = frame_idx
                     anchor_work = work_gray.copy()
@@ -1060,10 +1077,10 @@ def analyze_video_vision(
                 local_contrast = cv2.subtract(local_max, local_min)
                 stroke_mask = (grad >= 45) & (local_contrast >= 110)
 
-                # Restrict row profiles to the central 60% column band so corner HUD/chat boxes
-                # never trigger false centered caption bands or false top hook banners.
-                cx0_cap = int(work_w * 0.20)
-                cx1_cap = max(cx0_cap + 1, int(work_w * 0.80))
+                # Restrict row profiles to the central 40% column band (strictly between 0..0.30 and 0.70..1.00
+                # corner HUD/chat boxes) so corner overlays never trigger false captions or top hook banners.
+                cx0_cap = int(work_w * 0.30)
+                cx1_cap = max(cx0_cap + 1, int(work_w * 0.70))
                 stroke_center = stroke_mask[:, cx0_cap:cx1_cap].astype(np.float32)
                 row_bins = cv2.resize(stroke_center, (1, 64), interpolation=cv2.INTER_AREA).flatten()
                 row_stroke_samples.append(row_bins)
@@ -1071,9 +1088,9 @@ def analyze_video_vision(
                     turn_mask = np.logical_xor(stroke_mask, prev_stroke_mask).astype(np.float32)
                     turn_center = turn_mask[:, cx0_cap:cx1_cap]
                     r_turn = cv2.resize(turn_center, (1, 64), interpolation=cv2.INTER_AREA).flatten()
-                    c_turn = cv2.resize(turn_mask[int(work_h * 0.32) : int(work_h * 0.92), :], (32, 1), interpolation=cv2.INTER_AREA).flatten()
+                    g_turn = cv2.resize(turn_mask, (32, 64), interpolation=cv2.INTER_AREA)
                     row_turnover_samples.append(r_turn)
-                    col_turnover_samples.append(c_turn)
+                    grid_turnover_samples.append(g_turn)
                 prev_stroke_mask = stroke_mask
 
             # Compact visual artifacts in memory
@@ -1103,6 +1120,12 @@ def analyze_video_vision(
     if total_frames == 0:
         raise ValueError(f"Video contained zero decodable frames: {video_path}")
 
+    if save_artifacts and mid_frame_bgr is None:
+        if early_track_candidates:
+            mid_frame_bgr = early_track_candidates[len(early_track_candidates) // 2][2]
+        elif prev_full_bgr is not None:
+            mid_frame_bgr = prev_full_bgr
+
     # Close trailing anchor segment if video ended mid-window
     if (
         anchor_work is not None
@@ -1112,7 +1135,13 @@ def analyze_video_vision(
         and (total_frames - 1 - anchor_idx) >= 3
     ):
         atx, aty, asc, ainl, _afm = _estimate_motion_pair(
-            anchor_work, prev_work, anchor_flow, prev_flow, work_to_native, flow_to_native
+            anchor_work,
+            prev_work,
+            anchor_flow,
+            prev_flow,
+            work_to_native,
+            flow_to_native,
+            force_farneback=True,
         )
         anchor_segments.append(
             _AnchorSegmentData(
@@ -1279,8 +1308,9 @@ def analyze_video_vision(
             detected_hud.append(zname)
 
     # 5. Captions & top banner
+    eff_cap_hz = fps / float(cap_step)
     cap_info = _compute_caption_and_banner_metrics(
-        row_turnover_samples, row_stroke_samples, col_turnover_samples, cap_hz, duration_sec
+        row_turnover_samples, row_stroke_samples, grid_turnover_samples, eff_cap_hz, duration_sec
     )
 
     # 6. Color & lighting summary

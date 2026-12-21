@@ -107,6 +107,24 @@ def build_engine_a_upgrade_targets(
             }
         )
 
+    pop_dur = pop.get("duration_sec") or {}
+    if (
+        pop_dur.get("min") is not None
+        and pop_dur.get("max") is not None
+        and pop_dur.get("median") is not None
+        and float(pop_dur["median"]) < base["min_clip_duration_sec"]
+    ):
+        dur_change = (
+            f"Lower min_clip_duration_sec to {max(8.0, float(pop_dur['min'])):.1f}s and "
+            f"max_clip_duration_sec to {float(pop_dur['max']):.1f}s in clipping campaigns/*.json "
+            f"and src/config.py (popular median {float(pop_dur['median']):.1f}s < current "
+            f"{base['min_clip_duration_sec']:.0f}s min)."
+        )
+    else:
+        dur_change = (
+            "Align min_clip_duration_sec and max_clip_duration_sec in clipping campaigns/*.json "
+            "and src/config.py to channel popular duration IQR."
+        )
     _add(
         "Clip Duration",
         f"{base['min_clip_duration_sec']:.0f}-{base['max_clip_duration_sec']:.0f}s",
@@ -114,8 +132,53 @@ def build_engine_a_upgrade_targets(
         "duration_sec",
         unit="s",
         decimals=1,
+        priority="P0",
+        code_change=dur_change,
+    )
+
+    pop_fps = pop.get("native_fps") or {}
+    if pop_fps.get("median") is not None and float(pop_fps["median"]) > base["output_fps"] + 5:
+        target_fps = int(round(float(pop_fps["median"])))
+        fps_change = (
+            f"Parameterize fps={base['output_fps']} -> target_fps={target_fps} in "
+            f"src/renderers/ffmpeg_renderer.py and CampaignConfig (channel popular median {target_fps} fps)."
+        )
+    else:
+        fps_change = (
+            "Parameterize output target_fps in src/renderers/ffmpeg_renderer.py and "
+            "CampaignConfig to match channel native FPS."
+        )
+    _add(
+        "Output Frame Rate (FPS)",
+        f"{base['output_fps']} fps hardcoded in ffmpeg_renderer.py",
+        "native_fps",
+        "native_fps",
+        unit=" fps",
+        decimals=0,
+        priority="P0",
+        code_change=fps_change,
+    )
+
+    pop_o3 = pop.get("opening_3s_wps") or {}
+    if pop_o3.get("median") is not None:
+        o3_change = (
+            f"Require time_to_first_word_sec <= 0.15s, dead_tail_sec <= 0.10s, and rank "
+            f"candidates by opening_3s_wps >= {float(pop_o3['median']):.2f} in src/ideate.py."
+        )
+    else:
+        o3_change = (
+            "Require time_to_first_word_sec <= 0.15s, dead_tail_sec <= 0.10s, and rank "
+            "candidates by opening_3s_wps in src/ideate.py."
+        )
+    _add(
+        "Opening 3s Hook Density & Lead-In",
+        "Unconstrained (follows raw transcript clip start)",
+        "opening_3s_wps",
+        "opening_3s_wps",
+        unit=" WPS",
+        decimals=2,
         priority="P1",
-        code_change="Update min_clip_duration_sec / max_clip_duration_sec in campaigns/*.json and src/config.py defaults.",
+        code_change=o3_change,
     )
     _add(
         "Cut Cadence (cuts/min)",
@@ -138,28 +201,96 @@ def build_engine_a_upgrade_targets(
         priority="P1",
         code_change="Replace step-function if(lt(t,T),x0,x1) crop with eased linear/smoothstep crop expression when subject drifts.",
     )
-    _add(
-        "Caption Vertical Band (y center)",
-        f"{base['caption_y_min_pct_yt']*100:.1f}-{base['caption_y_max_pct_yt']*100:.1f}% (MarginV={base['caption_margin_v_px_yt']}px)",
-        "caption_y_center_pct",
-        "caption_y_center_pct",
-        unit="%",
-        mult=100.0,
-        decimals=1,
-        priority="P1",
-        code_change="Calibrate PLATFORM_SAFE_MARGINS[YOUTUBE_SHORTS]['margin_v'] and alignment in src/subtitles.py.",
-    )
-    _add(
-        "Top Hook Banner Coverage",
-        f"y={base['top_hook_banner_y_min_pct']*100:.1f}-{base['top_hook_banner_y_max_pct']*100:.1f}%, {base['hook_duration_sec']:.1f}s fixed",
-        "top_banner_coverage_ratio",
-        "top_banner_coverage_ratio",
-        unit="%",
-        mult=100.0,
-        decimals=1,
-        priority="P2",
-        code_change="Make hook banner duration, y-position, and optional disable configurable in CampaignConfig + FFmpegRenderer.",
-    )
+    cap_spec = visual_inspection.get("caption_visual_spec") or {}
+    overlay_spec = visual_inspection.get("overlay_visual_spec") or {}
+    cap_pop = pop.get("caption_y_center_pct")
+    cap_curr = f"{base['caption_y_min_pct_yt']*100:.1f}-{base['caption_y_max_pct_yt']*100:.1f}% (MarginV={base['caption_margin_v_px_yt']}px)"
+    if cap_pop and cap_pop.get("median") is not None:
+        _add(
+            "Caption Vertical Band (y center)",
+            cap_curr,
+            "caption_y_center_pct",
+            "caption_y_center_pct",
+            unit="%",
+            mult=100.0,
+            decimals=1,
+            priority="P1",
+            code_change="Calibrate PLATFORM_SAFE_MARGINS[YOUTUBE_SHORTS]['margin_v'] and alignment in src/subtitles.py.",
+        )
+    elif cap_spec.get("observed_y_band_estimate_pct"):
+        vis_band = str(cap_spec["observed_y_band_estimate_pct"])
+        n_vis = len(visual_inspection.get("inspected_videos") or [])
+        vis_tag = f"visual, {n_vis} frames; MP4 automated pending" if n_vis > 0 else "visual; MP4 automated pending"
+        targets.append(
+            {
+                "dimension": "Caption Vertical Band (y center)",
+                "engine_a_current": cap_curr,
+                "channel_target_popular": f"{vis_band} ({vis_tag})",
+                "channel_target_recent": f"{vis_band} ({vis_tag})",
+                "delta_and_gap": str(
+                    cap_spec.get("delta_note")
+                    or "Visual inspection indicates caption vertical band differs from Engine A lower-third."
+                ),
+                "priority": "P1",
+                "concrete_code_change": str(
+                    cap_spec.get("band_code_change")
+                    or "Calibrate PLATFORM_SAFE_MARGINS[YOUTUBE_SHORTS]['margin_v'] and alignment in src/subtitles.py."
+                ),
+            }
+        )
+    else:
+        _add(
+            "Caption Vertical Band (y center)",
+            cap_curr,
+            "caption_y_center_pct",
+            "caption_y_center_pct",
+            unit="%",
+            mult=100.0,
+            decimals=1,
+            priority="P1",
+            code_change="Calibrate PLATFORM_SAFE_MARGINS[YOUTUBE_SHORTS]['margin_v'] and alignment in src/subtitles.py.",
+        )
+
+    tb_pop = pop.get("top_banner_coverage_ratio")
+    tb_curr = f"y={base['top_hook_banner_y_min_pct']*100:.1f}-{base['top_hook_banner_y_max_pct']*100:.1f}%, {base['hook_duration_sec']:.1f}s fixed"
+    if tb_pop and tb_pop.get("median") is not None:
+        _add(
+            "Top Hook Banner Coverage",
+            tb_curr,
+            "top_banner_coverage_ratio",
+            "top_banner_coverage_ratio",
+            unit="%",
+            mult=100.0,
+            decimals=1,
+            priority="P1",
+            code_change="Make hook banner duration, y-position, and optional disable configurable in CampaignConfig + FFmpegRenderer.",
+        )
+    elif overlay_spec.get("top_hook_banner_card"):
+        tb_obs = str(overlay_spec["top_hook_banner_card"])
+        targets.append(
+            {
+                "dimension": "Top Hook Banner Coverage",
+                "engine_a_current": tb_curr,
+                "channel_target_popular": f"{tb_obs} (visual; MP4 automated pending)",
+                "channel_target_recent": f"{tb_obs} (visual; MP4 automated pending)",
+                "delta_and_gap": f"Engine A forces a top hook card for {base['hook_duration_sec']:.1f}s; visual inspection observed: {tb_obs}.",
+                "priority": "P1",
+                "concrete_code_change": "Add enable_top_hook_banner: bool = False option for clipping campaigns in CampaignConfig + FFmpegRenderer.",
+            }
+        )
+    else:
+        _add(
+            "Top Hook Banner Coverage",
+            tb_curr,
+            "top_banner_coverage_ratio",
+            "top_banner_coverage_ratio",
+            unit="%",
+            mult=100.0,
+            decimals=1,
+            priority="P1",
+            code_change="Make hook banner duration, y-position, and optional disable configurable in CampaignConfig + FFmpegRenderer.",
+        )
+
     _add(
         "Speech Pacing (WPM)",
         "Unconstrained (follows raw source clip)",
@@ -212,19 +343,25 @@ def build_engine_a_upgrade_targets(
         code_change="Add vertical eye-line framing target in build_podcast_smart_filtergraph / streamer_split.",
     )
 
-    # Extra HUD / visual-inspection row if detected
     hud_freq = overall.get("hud_zone_frequency") or {}
     active_hud = [k for k, v in sorted(hud_freq.items(), key=lambda kv: kv[1], reverse=True) if v >= 0.25]
-    cap_spec = visual_inspection.get("caption_visual_spec") or {}
+    twitch_obs = str(overlay_spec.get("twitch_chat_visible") or "")
+    if active_hud:
+        hud_target = ", ".join(active_hud)
+        hud_gap = f"Active zones detected in >=25% of sample: {hud_freq}"
+    elif twitch_obs:
+        hud_target = f"{twitch_obs} (visual; MP4 automated pending)"
+        hud_gap = f"Visual inspection noted corner overlay ({twitch_obs}); automated corner frequency awaits full MP4 run."
+    else:
+        hud_target = "none >=25% frequency"
+        hud_gap = "No HUD zones measured."
     targets.append(
         {
             "dimension": "HUD / Chat Zone Masking",
             "engine_a_current": "No HUD/chat masking (full source corner pass-through)",
-            "channel_target_popular": ", ".join(active_hud) if active_hud else "none >=25% frequency",
-            "channel_target_recent": ", ".join(active_hud) if active_hud else "none >=25% frequency",
-            "delta_and_gap": (
-                f"Active zones detected in >=25% of sample: {hud_freq}" if hud_freq else "No HUD zones measured."
-            ),
+            "channel_target_popular": hud_target,
+            "channel_target_recent": hud_target,
+            "delta_and_gap": hud_gap,
             "priority": "P2",
             "concrete_code_change": "Add optional corner crop/mask box in CampaignConfig to exclude scrolling chat/HUD overlays.",
         }
@@ -238,7 +375,10 @@ def build_engine_a_upgrade_targets(
                 "channel_target_recent": str(cap_spec.get("summary") or "see visual_inspection"),
                 "delta_and_gap": str(cap_spec.get("delta_note") or "Cross-verified from representative frames."),
                 "priority": "P1",
-                "concrete_code_change": "Update chunk_words max_words/min_words, casing, colors, outline, and pop scale in src/subtitles.py.",
+                "concrete_code_change": str(
+                    cap_spec.get("recommended_code_change")
+                    or "Update chunk_words max_words, primary color, outline, and vertical alignment preset in src/subtitles.py to match visual_inspection.caption_visual_spec."
+                ),
             }
         )
     return targets

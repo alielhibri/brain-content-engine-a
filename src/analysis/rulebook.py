@@ -196,19 +196,26 @@ def _compute_cohort_deltas(pop: dict[str, Any], rec: dict[str, Any]) -> dict[str
         "motion_share_static",
         "motion_share_zoom_punch",
         "motion_share_gradual_zoom",
+        "median_pan_speed_px_per_sec",
+        "max_zoom_ratio",
         "primary_face_eye_y_median",
         "primary_face_occupancy_median",
         "caption_y_center_pct",
         "caption_change_hz",
         "top_banner_coverage_ratio",
+        "brightness_median",
+        "contrast_std_median",
+        "saturation_median",
         "words_per_second",
         "words_per_minute",
+        "active_speaking_wps",
         "opening_3s_wps",
         "time_to_first_word_sec",
         "dead_tail_sec",
         "speech_pause_max_sec",
         "sentence_length_median_words",
         "audio_silence_max_sec",
+        "audio_dead_tail_sec",
         "integrated_lufs",
         "true_peak_dbfs",
         "speech_to_bg_ratio_db",
@@ -311,7 +318,7 @@ def build_rulebook(
     ]
 
     include_engine_a = format_profile == "clipping" or (
-        format_profile == "auto" and "clip" in manifest.slug.lower()
+        format_profile == "auto" and "clipping" in manifest.slug.lower()
     )
     rulebook: dict[str, Any] = {
         "schema_version": "1.0.0",
@@ -535,6 +542,10 @@ def render_report_md(rulebook: dict[str, Any], records: list[VideoAnalysisRecord
     )
     if vis.get("inspection_scope"):
         lines.append(f"- Scope: `{vis['inspection_scope']}`")
+        if ss["videos_processed"] > 0 and "mp4_blocked" in str(vis["inspection_scope"]).lower():
+            lines.append(
+                "- Warning: visual_inspection_notes.json predates full MP4 decoding; re-inspect generated 2-second contact sheets and update visual_inspection_notes.json."
+            )
     lines.extend(
         [
             f"- Inspected videos: `{len(vis.get('inspected_videos') or [])}`",
@@ -583,6 +594,16 @@ def render_report_md(rulebook: dict[str, Any], records: list[VideoAnalysisRecord
     return "\n".join(lines)
 
 
+def _truncate_words(text: str, limit: int = 125) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= limit:
+        return clean
+    cut = clean[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    if not cut:
+        cut = clean[:limit]
+    return cut + "..."
+
+
 def render_context_md(rulebook: dict[str, Any]) -> str:
     """Render concise <=150-line hierarchical Brain context summary."""
     vq = rulebook["verified_quantitative"]
@@ -607,7 +628,7 @@ def render_context_md(rulebook: dict[str, Any]) -> str:
         f"- Full MP4 processed: {ss['videos_processed']}/{ss['videos_in_manifest']} ({ss['total_native_frames_processed']:,} native frames)",
         f"- Metadata/VTT/Posters: {ss.get('metadata_records_analyzed', 0)} metadata | {ss.get('vtt_transcripts_analyzed', 0)} VTTs | {ss.get('poster_frames_collected', 0)} posters",
         f"- Cohorts: popular={ss['popular_processed']}, recent={ss['recent_processed']}, recent_only={ss['recent_only_processed']}",
-        f"- Access limited: `{ss['access_limited']}`" + (f" ({ss['access_note'][:140]})" if ss.get("access_note") else ""),
+        f"- Access limited: `{ss['access_limited']}`" + (f" ({_truncate_words(ss['access_note'], 135)})" if ss.get("access_note") else ""),
         f"- Visual inspection: `{vis['status']}`" + (f" | scope=`{vis['inspection_scope']}`" if vis.get("inspection_scope") else ""),
         "",
         "## Key Quantitative Targets (Popular / Recent Medians)",
@@ -631,7 +652,7 @@ def render_context_md(rulebook: dict[str, Any]) -> str:
     if vis.get("contradictions_and_corrections"):
         lines.extend(["", "## Key Visual Corrections"])
         for c in vis["contradictions_and_corrections"][:6]:
-            lines.append(f"- {c.get('area', 'general')}: {c.get('visual', '')[:120]}")
+            lines.append(f"- {c.get('area', 'general')}: {_truncate_words(str(c.get('visual', '')), 125)}")
 
     if rulebook.get("engine_a_targets"):
         lines.extend(["", "## Top Engine A Upgrades"])

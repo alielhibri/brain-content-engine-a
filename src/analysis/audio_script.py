@@ -119,7 +119,7 @@ def _detect_opening_pattern_tags(hook_text: str) -> list[str]:
         tags.append("mid_action_pronoun_open")
     if re.search(r"\b(\d+|million|thousand|hundred|percent|dollars|\$)\b", lower):
         tags.append("number_or_stakes")
-    if re.search(r"\b(i |we |my |you )\b", lower):
+    if re.search(r"\b(i|i'm|we|we're|my|you|you're|y'all)\b", lower):
         tags.append("direct_address_or_pov")
     if not tags:
         tags.append("statement_open")

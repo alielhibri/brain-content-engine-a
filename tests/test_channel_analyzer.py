@@ -549,3 +549,121 @@ def test_degraded_metadata_vtt_zero_pollution(tmp_path: Path) -> None:
     assert len(ctx.splitlines()) <= 150
 
 
+def test_visual_cross_verification_regressions(tmp_path: Path) -> None:
+    w, h, fps = 540, 960, 30.0
+
+    # Case A: 10s slow gradual zoom (1.00x -> 1.15x) must NOT collapse to static
+    base_zoom = _make_textured_canvas(w, h, seed=21, palette="cool")
+    zoom10_frames: list[np.ndarray] = []
+    for i in range(300):
+        t = i / fps
+        zf = 1.0 + 0.15 * (t / 10.0)
+        cw = w / zf
+        ch = h / zf
+        x0 = (w - cw) * 0.5
+        y0 = (h - ch) * 0.5
+        src_pts = np.float32([[x0, y0], [x0 + cw, y0], [x0, y0 + ch]])
+        dst_pts = np.float32([[0, 0], [w, 0], [0, h]])
+        mat = cv2.getAffineTransform(src_pts, dst_pts)
+        zoom10_frames.append(cv2.warpAffine(base_zoom, mat, (w, h), flags=cv2.INTER_LINEAR))
+    zoom10_mp4 = tmp_path / "slow_zoom_10s.mp4"
+    _write_mp4_from_frames(zoom10_mp4, zoom10_frames, fps=fps)
+
+    mz = analyze_video_vision(zoom10_mp4, video_id="slow_zoom_10s", save_artifacts=False)
+    assert mz.dominant_motion_class == "gradual_zoom", f"share={mz.motion_time_share}"
+    assert mz.motion_time_share.get("gradual_zoom", 0.0) >= 0.70
+    assert 1.09 <= mz.max_zoom_ratio <= 1.22, f"max_zoom={mz.max_zoom_ratio}"
+
+    # Case B: Horizontal background grid lines + flickering bottom_right HUD + zero captions/banner
+    grid_bg = np.full((h, w, 3), 26, dtype=np.uint8)
+    for y in range(0, h, 48):
+        cv2.line(grid_bg, (0, y), (w, y), (72, 72, 82), 1)
+    case_b_frames: list[np.ndarray] = []
+    for i in range(180):
+        f = grid_bg.copy()
+        phase = i // 3
+        rng = np.random.default_rng(2000 + phase)
+        cv2.rectangle(f, (int(w * 0.72), int(h * 0.76)), (int(w * 0.98), int(h * 0.98)), (15, 15, 20), -1)
+        for line_idx in range(6):
+            yy = int(h * 0.78) + line_idx * 28
+            col = (245, 245, 245) if (line_idx + phase) % 2 == 0 else (40, 235, 90)
+            x_end = int(w * 0.74) + int(rng.integers(45, 125))
+            cv2.rectangle(f, (int(w * 0.74), yy), (x_end, yy + 14), col, -1)
+        case_b_frames.append(f)
+    case_b_mp4 = tmp_path / "grid_hud_only.mp4"
+    _write_mp4_from_frames(case_b_mp4, case_b_frames, fps=fps)
+
+    mb = analyze_video_vision(case_b_mp4, video_id="grid_hud_only", save_artifacts=False)
+    assert "bottom_right" in mb.detected_hud_zones, f"hud={mb.hud_zone_scores}"
+    assert mb.caption_detected is False
+    assert mb.top_banner_detected is False
+    assert mb.split_screen_ratio == 0.0
+
+    # Case C: True 50/50 split-screen + 3.0s opening top hook banner inside a 12s video
+    split_base = np.zeros((h, w, 3), dtype=np.uint8)
+    split_base[: h // 2, :] = (40, 85, 185)  # warm orange-red top half
+    split_base[h // 2 :, :] = (175, 105, 35)  # cool blue bottom half
+    case_c_frames: list[np.ndarray] = []
+    for i in range(360):
+        f = split_base.copy()
+        if i < 90:  # 0.0..3.0s (25% of 12s clip)
+            cv2.rectangle(f, (int(w * 0.18), int(h * 0.08)), (int(w * 0.82), int(h * 0.21)), (18, 18, 22), -1)
+            cv2.putText(
+                f,
+                "WAIT FOR IT",
+                (int(w * 0.22), int(h * 0.135)),
+                cv2.FONT_HERSHEY_DUPLEX,
+                1.25,
+                (255, 255, 255),
+                3,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                f,
+                "CRAZY MOMENT",
+                (int(w * 0.20), int(h * 0.185)),
+                cv2.FONT_HERSHEY_DUPLEX,
+                1.10,
+                (255, 230, 60),
+                3,
+                cv2.LINE_AA,
+            )
+        case_c_frames.append(f)
+    case_c_mp4 = tmp_path / "split_opening_banner.mp4"
+    _write_mp4_from_frames(case_c_mp4, case_c_frames, fps=fps)
+
+    mc = analyze_video_vision(case_c_mp4, video_id="split_opening_banner", save_artifacts=False)
+    assert mc.split_screen_ratio >= 0.80, f"split_ratio={mc.split_screen_ratio}"
+    assert mc.split_screen_seam_y is not None and 0.45 <= mc.split_screen_seam_y <= 0.55
+    assert mc.top_banner_detected is True, f"top_banner={mc.top_banner_detected}, dur={mc.top_banner_duration_sec}"
+    assert 2.2 <= mc.top_banner_duration_sec <= 3.8, f"dur={mc.top_banner_duration_sec}"
+
+
+def test_reusable_profile_isolation_and_opening_tags(tmp_path: Path) -> None:
+    from src.analysis.audio_script import _detect_opening_pattern_tags
+    from src.analysis.models import DatasetManifest
+    from src.analysis.rulebook import build_rulebook
+
+    for generic_slug in ("ricksclips3000", "satisfying_shape5"):
+        m_gen = DatasetManifest(slug=generic_slug, source_url=f"https://www.youtube.com/@{generic_slug}/shorts")
+        rb_gen = build_rulebook(m_gen, [], analysis_dir=tmp_path / generic_slug, format_profile="auto")
+        assert rb_gen["format_profile"] == "generic"
+        assert "engine_a_targets" not in rb_gen
+
+    m_clip = DatasetManifest(
+        slug="other_clipping_channel",
+        source_url="https://www.youtube.com/@otherclips/shorts",
+        access_limited=True,
+    )
+    rb_clip = build_rulebook(m_clip, [], analysis_dir=tmp_path / "empty_notes", format_profile="clipping")
+    targets_blob = json.dumps(rb_clip["engine_a_targets"])
+    for leaked in ("clippingmaniaa", "11 posters", "14/15", "16/20", "MQFyJ1dRPxk"):
+        assert leaked not in targets_blob, f"Leaked channel-specific string: {leaked}"
+    by_dim = {t["dimension"]: t for t in rb_clip["engine_a_targets"]}
+    assert by_dim["Caption Vertical Band (y center)"]["channel_target_popular"] == "n/a"
+    assert by_dim["Top Hook Banner Coverage"]["channel_target_popular"] == "n/a"
+
+    tags = _detect_opening_pattern_tags("I'm in your city, wait what?")
+    assert "question" in tags
+    assert "exclamatory_or_interrupt" in tags
+    assert "direct_address_or_pov" in tags

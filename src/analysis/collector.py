@@ -677,7 +677,8 @@ def collect_youtube_channel(
         dl_opts: dict[str, Any] = {
             "format": (
                 "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[format_note*=original][ext=m4a]/"
-                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[language=en][ext=m4a]/"
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[language*=-orig][ext=m4a]/"
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[format_note!*='dubbed'][ext=m4a]/"
                 "bestvideo[ext=mp4][vcodec^=avc1][height<=1920]+bestaudio[ext=m4a]/"
                 "bestvideo[ext=mp4][height<=1920]+bestaudio[ext=m4a]/"
                 "best[ext=mp4]/best"

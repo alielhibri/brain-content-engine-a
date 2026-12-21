@@ -1,6 +1,6 @@
 # Quantitative Video Style Analysis Report: `clippingmaniaa`
 
-- Generated (UTC): `2026-12-21T11:15:50.304362+00:00`
+- Generated (UTC): `2026-12-21T14:24:01.563988+00:00`
 - Schema version: `1.0.0`
 - Source URL: `https://www.youtube.com/@clippingmaniaa/shorts`
 - Format profile: `clipping`
@@ -18,8 +18,8 @@ python -m src.cli analyze-channel --url "https://www.youtube.com/@clippingmaniaa
 
 ## Synthetic Ground-Truth Pipeline Validation
 
-- Status: `pass_with_documented_limitations`
-- Summary: All core detectors (cuts, 60fps smooth pan, slow gradual zoom, zoom punch, HUD corners, caption bands, LUFS, silence gaps, dead tail, Whisper CPU int8) validated against synthetic ground truth; 2 minor caveats documented (top_banner FP on dense geometric backgrounds; split seam y offset by opaque caption box).
+- Status: `pass`
+- Summary: 6/6 exact on synthetic 1080p/60fps benchmark (2,280 native frames: cuts, 60fps smooth pan, slow gradual zoom, zoom punch, HUD corners, caption bands, top banner 3.2s vs 3.2s GT, LUFS, silence gaps, dead tail, Whisper CPU int8). Minor documented note: split_screen_seam_y reads 0.55 instead of 0.50 when an opaque black caption box overlays the center seam.
 
 ## Cohort Comparison: Popular vs Recent
 
@@ -47,7 +47,7 @@ python -m src.cli analyze-channel --url "https://www.youtube.com/@clippingmaniaa
 | Saturation | n/a | n/a | n/a | n/a |
 | Words / sec | 3.03 (IQR 2.03) | 2.40 (IQR 1.75) | 3.24 (IQR 0.95) | -0.84 |
 | Words / min | 181.6 (IQR 122.0) | 144.0 (IQR 104.8) | 194.3 (IQR 57.0) | -50.3 |
-| Active speaking WPS | 2.69 (IQR 1.58) | 2.22 (IQR 1.48) | 2.99 (IQR 1.09) | n/a |
+| Active speaking WPS | 2.69 (IQR 1.58) | 2.22 (IQR 1.48) | 2.99 (IQR 1.09) | -0.77 |
 | Opening 3s WPS | 3.50 (IQR 2.25) | 3.00 (IQR 2.33) | 4.67 (IQR 1.00) | -1.67 |
 | Time to first word | 0.00s (IQR 0.14) | 0.00s (IQR 0.00) | 0.14s (IQR 0.10) | -0.14s |
 | Transcript dead tail | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | 0.00s (IQR 0.00) | +0.00s |
@@ -137,9 +137,9 @@ python -m src.cli analyze-channel --url "https://www.youtube.com/@clippingmaniaa
 - **Top hook banner card (Engine A assumption vs @clippingmaniaa posters)**: automated=n/a on @clippingmaniaa MP4 (blocked by HTTP 403); Engine A renders a 3.0s dark rounded banner at y=7.6%-21.1% | visual=0 of 20 @clippingmaniaa public poster frames display a top hook banner card; hooks open directly on reaction faces/action with title carried by the platform title and 1-word captions | action=Make top hook banner optional/disabled by default for @clippingmaniaa-style clipping campaigns in CampaignConfig + FFmpegRenderer (re-verify over full MP4 on residential IP)
 - **Caption chunk size and vertical placement (Engine A vs @clippingmaniaa posters)**: automated=n/a on @clippingmaniaa MP4 (blocked by HTTP 403); Engine A uses 2-3 words white+gold at lower-third y=74.5%-79.2% (MarginV=400px) | visual=Inspected @clippingmaniaa posters show mostly 1-word bold yellow uppercase (or short 2-3 word action tag) near vertical center y=48%-61%, sitting directly on the horizontal seam in 50/50 split-screens | action=Add a 1-word center-yellow preset (Alignment=5 / MarginV~900px, max_words=1, primary yellow &H0000E5FF&, thick black outline) to src/subtitles.py
 - **Slow 10s gradual zoom detector (synthetic benchmark cross-verification)**: automated=Initial run missed synth_pop_03 1.0x->1.15x over 10s (reported dom=static, max_zoom=1.0252) because 1.75s sub-intervals fell below the 4% single-interval threshold | visual=Contact sheet synth_pop_03 clearly showed progressive frame-scale zoom across 0s..8s | action=Added whole-shot cumulative zoom check in src/analysis/vision.py; rerun confirmed dom=gradual_zoom, share=100%, max_zoom_ratio=1.1455x (GT 1.15x)
-- **Corner HUD false-positive captions (synthetic benchmark cross-verification)**: automated=Initial run flagged caption_detected=True@0.789 on synth_rec_01 which had NO captions, only a flickering bottom_right HUD | visual=Verified visually that synth_rec_01 has zero burned-in captions; only bottom_right corner activity | action=Scoped caption/banner row stroke aggregation to the central 60% width band (x in [0.20, 0.80]); rerun confirmed synth_rec_01 caption_detected=False
+- **Corner HUD false-positive captions (synthetic benchmark cross-verification)**: automated=Initial run flagged caption_detected=True@0.789 on synth_rec_01 which had NO captions, only a flickering bottom_right HUD | visual=Verified visually that synth_rec_01 has zero burned-in captions; only bottom_right corner activity | action=Scoped caption/banner row stroke aggregation to the central 60% width band (x in [0.20, 0.80]); rerun confirmed synth_rec_01 caption_detected=False (later narrowed to central 40% x in [0.30, 0.70] below)
 - **Thin background horizontal grid lines triggering split_screen_seam (synthetic benchmark)**: automated=Initial run flagged split_screen_ratio=1.0 at y=0.406 on synth_pop_01, synth_rec_01, and synth_rec_02 | visual=cut_before.png confirmed horizontal grid lines on the dark background were uniform color above and below, not a split-screen boundary | action=Added cross-seam BGR color discontinuity >= 22.0 requirement in _detect_split_screen_seam(); rerun confirmed split_screen_ratio=0.0 on all non-split videos and 1.0 on synth_pop_03 (y=0.55 due to zoomed caption box below y=0.50)
-- **Residual known limitation: top_banner_detected false positive on textured stripes/checkerboard**: automated=synth_pop_01 (11.25s) and synth_rec_01 (6.5s) still triggered top_banner_detected=True after central-60% scoping | visual=Confirmed synth_pop_01 and synth_rec_01 contain dense high-contrast vertical stripes/checkerboard patterns across y=0.02..0.30, not text banners | action=Document honestly: static-pattern scenes can elevate top_banner_detected; treat as candidate signal pending visual confirmation on real MP4 runs
+- **Top banner false positives on corner HUDs and geometric backgrounds (synthetic benchmark)**: automated=Initial run flagged top_banner_detected=True on synth_pop_01 (11.25s) and synth_rec_01 (6.5s) where no banner existed | visual=Confirmed synth_pop_01 leaked top_right HUD columns into x=[0.20, 0.80] and synth_rec_01 hit a single checkerboard seam row | action=Narrowed caption/banner row aggregation to central 40% (x in [0.30, 0.70]), added opening ~4.0s window check, and required >=2 rows above max(0.08, body_med*1.5+0.02); rerun confirmed 6/6 exact (synth_pop_04=True 3.2s vs 3.2s GT, all 5 others=False)
 - **Split-screen seam y offset when caption box overlays seam**: automated=synth_pop_03 detected split_screen_seam_y=0.55 instead of 0.50 | visual=synth_pop_03 contact sheet shows the opaque black caption box sits over y=0.49..0.55, shifting peak cross-seam color diff to the bottom edge of the caption box | action=Documented as expected behavior when opaque boxes cover the divider seam
 
 ## Hypotheses (Non-Causal / Pending Experiment)
@@ -152,15 +152,17 @@ python -m src.cli analyze-channel --url "https://www.youtube.com/@clippingmaniaa
 
 | Priority | Dimension | Engine A Current | Popular Target | Recent Target | Code Change |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| P1 | Clip Duration | 25-55s | 16.0s (IQR 5.5, n=15) | 21.0s (IQR 11.0, n=5) | Update min_clip_duration_sec / max_clip_duration_sec in campaigns/*.json and src/config.py defaults. |
+| P0 | Clip Duration | 25-55s | 16.0s (IQR 5.5, n=15) | 21.0s (IQR 11.0, n=5) | Lower min_clip_duration_sec to 12.0s and max_clip_duration_sec to 26.0s in clipping campaigns/*.json and src/config.py (popular median 16.0s < current 25s min). |
+| P0 | Output Frame Rate (FPS) | 30 fps hardcoded in ffmpeg_renderer.py | 60 fps (IQR 15, n=15) | 60 fps (IQR 0, n=5) | Parameterize fps=30 -> target_fps=60 in src/renderers/ffmpeg_renderer.py and CampaignConfig (channel popular median 60 fps). |
+| P1 | Opening 3s Hook Density & Lead-In | Unconstrained (follows raw transcript clip start) | 3.00 WPS (IQR 2.33, n=13) | 4.67 WPS (IQR 1.00, n=5) | Require time_to_first_word_sec <= 0.15s, dead_tail_sec <= 0.10s, and rank candidates by opening_3s_wps >= 3.00 in src/ideate.py. |
 | P1 | Cut Cadence (cuts/min) | ~source cuts + hard piecewise crop (min_hold=1.5s) | n/a | n/a | Tune stabilize_camera_timeline min_hold_sec and shot-selection density in src/renderers/ffmpeg_renderer.py. |
 | P1 | Smooth Pan / Camera Tracking Share | hard_cut_piecewise_crop_only (easing=False) | n/a | n/a | Replace step-function if(lt(t,T),x0,x1) crop with eased linear/smoothstep crop expression when subject drifts. |
-| P1 | Caption Vertical Band (y center) | 74.5-79.2% (MarginV=400px) | n/a | n/a | Calibrate PLATFORM_SAFE_MARGINS[YOUTUBE_SHORTS]['margin_v'] and alignment in src/subtitles.py. |
-| P2 | Top Hook Banner Coverage | y=7.6-21.1%, 3.0s fixed | n/a | n/a | Make hook banner duration, y-position, and optional disable configurable in CampaignConfig + FFmpegRenderer. |
+| P1 | Caption Vertical Band (y center) | 74.5-79.2% (MarginV=400px) | 48-61% frame height (directly on center seam in 50/50 split-screens) (visual, 11 frames; MP4 automated pending) | 48-61% frame height (directly on center seam in 50/50 split-screens) (visual, 11 frames; MP4 automated pending) | Add center Alignment=5 (MarginV~900px or centered y=50%) preset to src/subtitles.py. |
+| P1 | Top Hook Banner Coverage | y=7.6-21.1%, 3.0s fixed | Not observed on any of the 20 @clippingmaniaa poster frames (0/20) (visual; MP4 automated pending) | Not observed on any of the 20 @clippingmaniaa poster frames (0/20) (visual; MP4 automated pending) | Add enable_top_hook_banner: bool = False option for clipping campaigns in CampaignConfig + FFmpegRenderer. |
 | P2 | Speech Pacing (WPM) | Unconstrained (follows raw source clip) | 144.0 WPM (IQR 104.8, n=13) | 194.3 WPM (IQR 57.0, n=5) | Score/rank candidate clips by opening_3s_wps and active_speaking_wps in src/ideate.py prompt criteria. |
 | P1 | Max Silence Gap | QA limit 2.0s, no auto-trim | n/a | n/a | Tighten QA max_silence_gap_sec in src/qa.py and add dead-air jump-cut trimming prior to FFmpeg render. |
 | P0 | Integrated Loudness (LUFS) | Unnormalized pass-through (QA min -42.0 LUFS) | n/a | n/a | Add FFmpeg loudnorm=I=-14:TP=-1.0:LRA=7 (or channel median LUFS) in src/renderers/ffmpeg_renderer.py audio chain. |
 | P1 | True Peak (dBFS) | No limiter/true-peak cap | n/a | n/a | Pair loudnorm with TP cap and verify true_peak_dbfs <= -0.5 in src/qa.py. |
 | P2 | Primary Face Eye-Line (y%) | No vertical crop offset (y=0 full height) | n/a | n/a | Add vertical eye-line framing target in build_podcast_smart_filtergraph / streamer_split. |
-| P2 | HUD / Chat Zone Masking | No HUD/chat masking (full source corner pass-through) | none >=25% frequency | none >=25% frequency | Add optional corner crop/mask box in CampaignConfig to exclude scrolling chat/HUD overlays. |
-| P1 | Caption Typography & Chunking (Visual) | DejaVu Sans 74px, 2-3 words uppercase, gold active highlight | 1-word bold yellow uppercase (thick black outline, no box), centered at y~48%-61% (single-frame posters only; pop animation unverified without MP4) | 1-word bold yellow uppercase (thick black outline, no box), centered at y~48%-61% (single-frame posters only; pop animation unverified without MP4) | Update chunk_words max_words/min_words, casing, colors, outline, and pop scale in src/subtitles.py. |
+| P2 | HUD / Chat Zone Masking | No HUD/chat masking (full source corner pass-through) | Yes on MQFyJ1dRPxk (top-right approx x=62%-100%, y=0%-33% with viewer count overlay below chat) (visual; MP4 automated pending) | Yes on MQFyJ1dRPxk (top-right approx x=62%-100%, y=0%-33% with viewer count overlay below chat) (visual; MP4 automated pending) | Add optional corner crop/mask box in CampaignConfig to exclude scrolling chat/HUD overlays. |
+| P1 | Caption Typography & Chunking (Visual) | DejaVu Sans 74px, 2-3 words uppercase, gold active highlight | 1-word bold yellow uppercase (thick black outline, no box), centered at y~48%-61% (single-frame posters only; pop animation unverified without MP4) | 1-word bold yellow uppercase (thick black outline, no box), centered at y~48%-61% (single-frame posters only; pop animation unverified without MP4) | Update chunk_words max_words=1, primary yellow &H0000E5FF&, thick black outline, and center Alignment=5 in src/subtitles.py. |
