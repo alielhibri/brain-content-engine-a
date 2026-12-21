@@ -161,7 +161,8 @@ def test_podcast_smart_two_person_split_render_puts_left_top_and_right_bottom(
                 # Left speaker subject (vivid coral-orange) at x=120..440
                 "drawbox=x=120:y=110:w=320:h=500:color=0xff5a36:t=fill,"
                 # Right speaker subject (vivid cyan-blue) at x=840..1160
-                "drawbox=x=840:y=110:w=320:h=500:color=0x00c8ff:t=fill"
+                "drawbox=x=840:y=110:w=320:h=500:color=0x00c8ff:t=fill,"
+                "noise=alls=8:allf=t"
             ),
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest",

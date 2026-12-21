@@ -100,6 +100,25 @@ class ContentLedger:
                     revenue_currency TEXT NOT NULL DEFAULT 'USD' CHECK(revenue_currency IN ('USD', 'EUR')),
                     notes TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS video_critiques (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    updated_at TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    video_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    verdict TEXT NOT NULL CHECK(verdict IN ('PASS_TO_HUMAN', 'REJECT')),
+                    overall_score REAL NOT NULL,
+                    hook_score REAL NOT NULL,
+                    framing_score REAL NOT NULL,
+                    caption_score REAL NOT NULL,
+                    pacing_score REAL NOT NULL,
+                    audio_score REAL NOT NULL,
+                    uncalibrated_no_references INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    critique_json TEXT NOT NULL,
+                    UNIQUE(run_id, video_id)
+                );
                 """
             )
 
@@ -368,6 +387,93 @@ class ContentLedger:
             rows = conn.execute(
                 "SELECT * FROM run_financials ORDER BY updated_at DESC"
             ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_video_critique(
+        self,
+        *,
+        run_id: str,
+        video_id: str,
+        model: str,
+        verdict: str,
+        overall_score: float,
+        hook_score: float,
+        framing_score: float,
+        caption_score: float,
+        pacing_score: float,
+        audio_score: float,
+        uncalibrated_no_references: bool,
+        estimated_cost_usd: float,
+        critique_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a multimodal VideoCritique scorecard for a rendered video."""
+        norm_verdict = verdict.strip().upper()
+        if norm_verdict not in {"PASS_TO_HUMAN", "REJECT"}:
+            raise ValueError(f"Invalid critique verdict '{verdict}'")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO video_critiques (
+                    updated_at, run_id, video_id, model, verdict,
+                    overall_score, hook_score, framing_score, caption_score,
+                    pacing_score, audio_score, uncalibrated_no_references,
+                    estimated_cost_usd, critique_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, video_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    model = excluded.model,
+                    verdict = excluded.verdict,
+                    overall_score = excluded.overall_score,
+                    hook_score = excluded.hook_score,
+                    framing_score = excluded.framing_score,
+                    caption_score = excluded.caption_score,
+                    pacing_score = excluded.pacing_score,
+                    audio_score = excluded.audio_score,
+                    uncalibrated_no_references = excluded.uncalibrated_no_references,
+                    estimated_cost_usd = excluded.estimated_cost_usd,
+                    critique_json = excluded.critique_json
+                """,
+                (
+                    now_iso,
+                    run_id,
+                    video_id,
+                    model,
+                    norm_verdict,
+                    float(overall_score),
+                    float(hook_score),
+                    float(framing_score),
+                    float(caption_score),
+                    float(pacing_score),
+                    float(audio_score),
+                    1 if uncalibrated_no_references else 0,
+                    float(estimated_cost_usd),
+                    json.dumps(critique_payload, ensure_ascii=False),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM video_critiques WHERE run_id = ? AND video_id = ?",
+                (run_id, video_id),
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+    def get_video_critique(self, *, run_id: str, video_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM video_critiques WHERE run_id = ? AND video_id = ?",
+                (run_id, video_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_video_critiques(self, *, run_id: str | None = None) -> list[dict[str, Any]]:
+        if run_id is not None:
+            sql = "SELECT * FROM video_critiques WHERE run_id = ? ORDER BY video_id ASC"
+            params: list[Any] = [run_id]
+        else:
+            sql = "SELECT * FROM video_critiques ORDER BY updated_at DESC"
+            params = []
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
 

@@ -7,11 +7,15 @@
     <a href="/" class="mono" style="font-size:11px;color:var(--text-muted);">&larr; All Runs</a>
     <h1 class="mono" style="margin-top:4px;">{{ manifest.run_id }}</h1>
   </div>
-  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
     <span class="badge badge-engine">{{ engine_badge }}</span>
     <span class="badge">{{ manifest.variant_strategy.label }}</span>
     <span class="badge mono">${{ "%.5f"|format(manifest.cost_ledger.total_cost_usd) }} total</span>
     <span class="badge mono">{{ "%.1f"|format(manifest.cost_ledger.avg_render_duration_sec) }}s/vid</span>
+    <a class="btn btn-sm {{ 'btn-accent' if active_filter == 'passing' else '' }} js-critic-filter"
+       href="/runs/{{ run_dir_name }}?filter=passing" data-filter="passing">Show Passing Only</a>
+    <a class="btn btn-sm {{ 'btn-accent' if active_filter == 'all' else '' }} js-critic-filter"
+       href="/runs/{{ run_dir_name }}?filter=all" data-filter="all">Show All</a>
   </div>
 </div>
 
@@ -19,13 +23,20 @@
   {% for item in videos %}
   {% set v = item.video %}
   {% set rev = item.review %}
-  <article class="video-card" data-run-id="{{ run_dir_name }}" data-video-id="{{ v.video_id }}">
+  {% set crit = item.critique %}
+  <article class="video-card" data-run-id="{{ run_dir_name }}" data-video-id="{{ v.video_id }}"
+           data-critic-verdict="{{ crit.verdict if crit else 'NONE' }}">
     <div class="video-card-head">
       <div>
         <strong class="mono">{{ v.video_id }}</strong>
         <span class="badge">{{ v.hook_style }}</span>
       </div>
-      <div style="display:flex;gap:6px;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        {% if crit %}
+        <span class="badge {{ 'badge-pass' if crit.verdict == 'PASS_TO_HUMAN' else 'badge-fail' }}">
+          {{ 'PASS' if crit.verdict == 'PASS_TO_HUMAN' else 'REJECT' }} {{ "%.1f"|format(crit.overall_score) }}
+        </span>
+        {% endif %}
         <span class="badge {{ 'badge-pass' if v.qa.passed else 'badge-fail' }}">
           {{ 'QA PASS' if v.qa.passed else 'QA FAIL' }}
         </span>
@@ -48,6 +59,38 @@
         <div class="kpi-label" style="margin-bottom:2px;">3s Hook Banner ({{ v.opening_sfx }} / {{ v.visual_variation }})</div>
         <div>{{ v.hook_banner_text }}</div>
       </div>
+
+      {% if crit %}
+      <div class="untrusted-box" style="border-left:3px solid {{ 'var(--pass)' if crit.verdict == 'PASS_TO_HUMAN' else 'var(--fail)' }};">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+          <strong class="mono" style="color:var(--text);">CRITIC SCORECARD ({{ crit.model }})</strong>
+          <span class="mono" style="font-size:11px;">cost=${{ "%.5f"|format(crit.estimated_cost_usd) }}</span>
+        </div>
+        {% if crit.uncalibrated_no_references %}
+        <div class="badge badge-warn" style="margin-bottom:6px;">UNCALIBRATED: NO REFERENCE VIDEOS</div>
+        {% endif %}
+        <div class="mono" style="font-size:11px;color:var(--text);margin-bottom:4px;">
+          hook={{ "%.1f"|format(crit.hook_score) }} | framing={{ "%.1f"|format(crit.framing_score) }} |
+          caption={{ "%.1f"|format(crit.caption_score) }} | pacing={{ "%.1f"|format(crit.pacing_score) }} |
+          audio={{ "%.1f"|format(crit.audio_score) }}
+        </div>
+        {% if crit.reference_comparison_notes %}
+        <div style="font-size:11px;margin-bottom:4px;">{{ crit.reference_comparison_notes }}</div>
+        {% endif %}
+        {% if crit.critical_defects %}
+        <div class="mono" style="font-size:11px;color:var(--fail);margin-top:4px;">
+          {% for d in crit.critical_defects %}
+          <div>[{{ "%.1f"|format(d.timestamp_sec) }}s {{ d.category|upper }}] {{ d.description }}</div>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if crit.actionable_fixes %}
+        <div class="mono" style="font-size:11px;color:var(--accent);margin-top:4px;">
+          Fixes: {{ crit.actionable_fixes|join(' · ') }}
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
 
       <div>
         <div style="font-weight:700;margin-bottom:3px;">{{ v.title }}</div>

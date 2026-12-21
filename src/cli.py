@@ -269,7 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="2D physics challenge format",
     )
     gen_p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
-    gen_p.add_argument("--duration", type=float, default=28.0, help="Target video duration in seconds (default: 28.0)")
+    gen_p.add_argument("--duration", type=float, default=35.0, help="Target max video duration in seconds (default: 35.0)")
     gen_p.add_argument("--hook-text", default=None, help="Optional custom top hook title card text")
     gen_p.add_argument("--output-dir", default="output", help="Base output directory (default: output)")
     gen_p.add_argument("--no-nice", action="store_true", help="Disable nice -n 19 wrapper on FFmpeg")
@@ -285,6 +285,17 @@ def build_parser() -> argparse.ArgumentParser:
     srv_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; pass Tailscale IP for remote phone review)")
     srv_p.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
 
+    # ---- Subcommand 7: critique (Multimodal Gemini Video Critic) ----
+    crt_p = sub.add_parser(
+        "critique",
+        help="Run reference-anchored multimodal Gemini video critic on every video in manifest.json",
+    )
+    crt_p.add_argument("--manifest", required=True, help="Path to output/<run_id>/manifest.json")
+    crt_p.add_argument("--references-dir", default=None, help="Optional directory of up to 3 reference .mp4 videos (e.g. references/<niche>)")
+    crt_p.add_argument("--model", default="gemini-helium", help="Gemini multimodal model name (default: gemini-helium)")
+    crt_p.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite WAL database path (default: data/content.db)")
+    crt_p.add_argument("--mock-critic", action="store_true", help="Use offline deterministic MockVideoCritic ($0)")
+
     return parser
 
 
@@ -295,6 +306,40 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             return _run_command(args)
+
+        if args.command == "critique":
+            from src.review.video_critic import (
+                GeminiVideoCritic,
+                MockVideoCritic,
+                VideoCriticProvider,
+                critique_manifest,
+            )
+
+            critic: VideoCriticProvider = (
+                MockVideoCritic() if args.mock_critic else GeminiVideoCritic(model=args.model)
+            )
+            results = critique_manifest(
+                manifest_path=Path(args.manifest),
+                critic=critic,
+                references_dir=Path(args.references_dir) if args.references_dir else None,
+                db_path=Path(args.db_path),
+            )
+            print("=" * 72)
+            print("BRAIN CONTENT DIVISION — MULTIMODAL VIDEO CRITIC REPORT")
+            print("=" * 72)
+            print(f"Manifest:   {args.manifest}")
+            print(f"Model:      {critic.model_name}")
+            print(f"Evaluated:  {len(results)} video(s)")
+            for c in results:
+                uncal = " [UNCALIBRATED: 0 refs]" if c.uncalibrated_no_references else f" [{c.reference_count} refs]"
+                print(
+                    f"  - {c.video_id} [{c.verdict}] overall={c.overall_score:.1f} "
+                    f"(hook={c.hook_score:.1f} frame={c.framing_score:.1f} cap={c.caption_score:.1f} "
+                    f"pace={c.pacing_score:.1f} aud={c.audio_score:.1f}) "
+                    f"cost=${c.estimated_cost_usd:.5f}{uncal}"
+                )
+            print("=" * 72)
+            return 0
 
         if args.command == "serve":
             import os

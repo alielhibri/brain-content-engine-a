@@ -558,14 +558,27 @@ def create_app(
 
     # ---- Page 2: Mobile-First 9:16 Video Review Gallery ----
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
-    def run_detail_page(request: Request, run_id: str) -> Response:
+    def run_detail_page(request: Request, run_id: str, filter: str = "all") -> Response:
         redir = _require_auth_page(request)
         if redir is not None:
             return redir
 
         manifest_path, manifest = _load_single_run(out_root, run_id)
         run_dir = manifest_path.parent
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_critiques: dict[str, dict[str, Any]] = {
+            v["video_id"]: v["critique"]
+            for v in raw_manifest.get("videos", [])
+            if isinstance(v, dict) and isinstance(v.get("critique"), dict)
+        }
         reviews_map = {r["video_id"]: r for r in ledger.list_video_reviews(run_id=manifest.run_id)}
+        critiques_map: dict[str, dict[str, Any]] = dict(manifest_critiques)
+        for c_row in ledger.list_video_critiques(run_id=manifest.run_id):
+            try:
+                critiques_map[c_row["video_id"]] = json.loads(c_row["critique_json"])
+            except Exception:
+                continue
+
         pubs_by_video: dict[str, list[dict[str, Any]]] = {}
         for p in ledger.list_publications(run_id=manifest.run_id):
             pubs_by_video.setdefault(p["video_id"], []).append(p)
@@ -589,6 +602,9 @@ def create_app(
                         media_exists = True
                     except ValueError:
                         media_exists = False
+            critique = critiques_map.get(v.video_id)
+            if filter == "passing" and critique is not None and critique.get("verdict") != "PASS_TO_HUMAN":
+                continue
             videos_ctx.append(
                 {
                     "video": v,
@@ -598,6 +614,7 @@ def create_app(
                         else None
                     ),
                     "review": reviews_map.get(v.video_id),
+                    "critique": critique,
                     "publications": list(reversed(pubs_by_video.get(v.video_id, [])))[:4],
                 }
             )
@@ -613,6 +630,7 @@ def create_app(
                 "engine_badge": _classify_engine(manifest.renderer_name),
                 "videos": videos_ctx,
                 "financials": financials,
+                "active_filter": "passing" if filter == "passing" else "all",
             },
         )
 
